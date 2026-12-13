@@ -7,7 +7,6 @@ It works in the **Claude Desktop app** on your computer. It does not work on the
 **You need:**
 - A Mac or Windows computer
 - Your Garmin Connect email and password
-- The file **garmin-connector.mcpb**
 
 ## Step 1: Install Claude Desktop
 If you already have it, skip to step 2.
@@ -23,16 +22,22 @@ This key lets Claude read your Garmin data. It can only read; it can't change an
 4. For how long the key lasts, choose **1 year**.
 5. Click **Create**, then **copy the key**.
 
-**Garmin shows the key only once.** Keep the page open until step 3 is finished. If you lose the key, no problem: delete it and create a new one.
+**Garmin shows the key only once.** Keep the page open until step 4 is finished. If you lose the key, no problem: delete it and create a new one.
 
-## Step 3: Install the Garmin extension in Claude
-1. Double-click **garmin-connector.mcpb**. Claude Desktop opens and shows an install window.
+## Step 3: Download the Garmin extension
+1. Click this link: **[Download garmin-connector.mcpb](https://github.com/Sy101/garmin-connector/releases/latest/download/garmin-connector.mcpb)**
+2. The file downloads to your **Downloads** folder. If your browser asks whether to keep the file, choose **Keep**.
+
+This link always gives you the newest version. To update later, download it again and repeat step 4.
+
+## Step 4: Install the Garmin extension in Claude
+1. Go to your **Downloads** folder and double-click **garmin-connector.mcpb**. Claude Desktop opens and shows an install window.
    - If nothing happens: open Claude Desktop and go to **Settings → Extensions** (in some versions, **Settings → Desktop app → Extensions**). Then either drag the file into that window, or use **Advanced settings → Install Extension…** and pick the file.
 2. Click **Install**.
 3. When it asks for the **Garmin Personal API key**, paste the key from step 2 and save.
 4. Make sure the extension is switched **on**.
 
-## Step 4: Try it
+## Step 5: Try it
 Start a new chat in Claude and ask, for example:
 - "How did I sleep this week?"
 - "Show my runs from the last month and how my heart rate changed."

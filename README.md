@@ -5,7 +5,11 @@ A Claude Desktop extension (`.mcpb`) that lets Claude read your own Garmin Conne
 - Each person installs it on their own computer and pastes their own Garmin key.
 - No server of ours is involved: the data goes from Garmin to that person's Claude (Anthropic).
 
-**Users:** follow [docs/SETUP.md](docs/SETUP.md).
+## Download
+
+**[⬇ Download garmin-connector.mcpb](https://github.com/Sy101/garmin-connector/releases/latest/download/garmin-connector.mcpb)** (latest version), then follow the 5-minute [setup guide](docs/SETUP.md).
+
+It requires the Claude Desktop app for Mac or Windows.
 
 ## Develop
 
@@ -14,6 +18,8 @@ npm install
 npm test      # builds server/index.mjs and runs the end-to-end tests against a fake Garmin API
 npm run pack  # tests, validates manifest.json, writes dist/garmin-connector.mcpb
 ```
+
+To release: bump `version` in manifest.json, package.json and src/server.js, run `npm run pack`, then `gh release create vX.Y.Z dist/garmin-connector.mcpb`. The download link always points at the latest release.
 
 - `src/garmin.js`: Personal API client. It swaps the key for a 24-hour token, kept in memory only.
 - `src/server.js`: the MCP server, with six read-only tools. Activity files (FIT) are read with Garmin's `@garmin/fitsdk`.
