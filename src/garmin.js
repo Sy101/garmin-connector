@@ -8,6 +8,8 @@ const BASE_URL = (process.env.GARMIN_PERSONAL_API_BASE_URL || 'https://personal.
 const TOKEN_PATH = '/personalapitoken-service/personal-api/personal-api-key/token';
 const REFRESH_WINDOW_MS = 60 * 60 * 1000; // renew a token that has under an hour left, like Garmin's client
 const TIMEOUT_MS = 30_000;
+const MAX_PARALLEL = 6; // requests in flight at once, across all tool calls; long ranges fan out up to this
+const MAX_BUSY_RETRIES = 2; // a 429 or 503 is retried after a short wait (at most 10 s in all) before giving up
 
 export const KEY_PAGE = 'https://connect.garmin.com/app/settings/personalApiToken';
 const HOW_TO_FIX =
@@ -23,10 +25,28 @@ export function createGarminClient(apiKey, { fetchImpl = fetch, now = Date.now }
   const key = (apiKey ?? '').trim();
   let token = null; // { value, expiresAt } in ms
   let pending = null; // in-flight exchange, shared by parallel calls
+  let active = 0;
+  const queue = [];
 
-  function getToken(force) {
+  // Runs fn once fewer than MAX_PARALLEL others are running; a finishing call hands its slot straight to the next.
+  // A request whose signal was aborted while it waited is skipped.
+  async function slot(fn, signal) {
+    if (active < MAX_PARALLEL) active++;
+    else await new Promise((resolve) => queue.push(resolve));
+    try {
+      if (signal?.aborted) throw new GarminError('Skipped: an earlier part of this request failed.');
+      return await fn();
+    } finally {
+      const next = queue.shift();
+      if (next) setImmediate(next); // next turn, so a failed caller can abort its queued siblings first
+      else active--;
+    }
+  }
+
+  // `stale` is a token Garmin just rejected: it is exchanged again unless a parallel call already replaced it.
+  function getToken(stale) {
     if (!key) return Promise.reject(new GarminError(`No Garmin key has been set up yet. ${HOW_TO_FIX}`));
-    if (!force && token && token.expiresAt - now() > REFRESH_WINDOW_MS) return Promise.resolve(token.value);
+    if (token && token.value !== stale && token.expiresAt - now() > REFRESH_WINDOW_MS) return Promise.resolve(token.value);
     pending ??= exchange().finally(() => (pending = null));
     return pending;
   }
@@ -48,24 +68,33 @@ export function createGarminClient(apiKey, { fetchImpl = fetch, now = Date.now }
     }
   }
 
-  // GET with the bearer token; on a 401 the key is exchanged again once.
+  // GET with the bearer token; on a 401 the key is exchanged again once, and a busy Garmin is retried after a wait.
   async function send(path, params, accept) {
     const url = new URL(BASE_URL + path);
     for (const [k, v] of Object.entries(params ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
-    for (let attempt = 0; ; attempt++) {
-      const res = await request(url, { headers: { Accept: accept, Authorization: `Bearer ${await getToken(attempt > 0)}` } });
+    for (let stale = null, busy = 0; ; ) {
+      const bearer = await getToken(stale);
+      const res = await request(url, { headers: { Accept: accept, Authorization: `Bearer ${bearer}` } });
       if (res.ok) return res;
-      if (res.status === 401 && attempt === 0) continue;
+      const body = (await res.text().catch(() => '')).slice(0, 300); // read it all, so the connection is freed
+      if ((res.status === 429 || res.status === 503) && busy < MAX_BUSY_RETRIES) {
+        await sleep(retryAfterMs(res.headers.get('retry-after'), busy++));
+        continue;
+      }
+      if (res.status === 401 && stale === null) {
+        stale = bearer;
+        continue;
+      }
       if (res.status === 401) throw new GarminError(BAD_KEY, 401);
       if (res.status === 403) throw new GarminError(`Garmin does not share this data through the Personal API (${url.pathname}).`, 403);
       if (res.status === 404) throw new GarminError(`Garmin has no data for this (${url.pathname}). The watch may not have recorded it that day.`, 404);
       if (res.status === 429) throw new GarminError('Garmin is limiting requests right now. Wait a few minutes, then ask for less data at a time.', 429);
-      const body = (await res.text()).slice(0, 300);
       throw new GarminError(`Garmin returned HTTP ${res.status} for ${url.pathname}${body ? `: ${body}` : ''}`, res.status);
     }
   }
 
-  async function get(path, params) {
+  // The slot is held until the body is read, so MAX_PARALLEL bounds whole requests.
+  const get = (path, params, signal) => slot(async () => {
     const text = await (await send(path, params, 'application/json')).text();
     if (!text) return null;
     try {
@@ -73,13 +102,20 @@ export function createGarminClient(apiKey, { fetchImpl = fetch, now = Date.now }
     } catch {
       throw new GarminError(`Garmin sent an unexpected reply for ${path}. Garmin may be having problems; try again later.`);
     }
-  }
+  }, signal);
 
-  async function getBytes(path) {
-    return new Uint8Array(await (await send(path, undefined, 'application/zip, application/octet-stream')).arrayBuffer());
-  }
+  const getBytes = (path) =>
+    slot(async () => new Uint8Array(await (await send(path, undefined, 'application/zip, application/octet-stream')).arrayBuffer()));
 
   return { get, getBytes };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Garmin's Retry-After in seconds when it sends one (capped at 5 s), else 1 s, then 2 s.
+function retryAfterMs(header, attempt) {
+  const s = header === null || header === '' ? NaN : Number(header);
+  return Math.min(Number.isFinite(s) && s >= 0 ? s * 1000 : 1000 * 2 ** attempt, 5_000);
 }
 
 // Reads the JWT "exp" claim without verifying it; null when the token is not a JWT.

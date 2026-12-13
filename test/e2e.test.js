@@ -8,7 +8,7 @@ import { Encoder, Profile } from '@garmin/fitsdk';
 import { zipSync } from 'fflate';
 
 const jwt = (exp) => ['e30', Buffer.from(JSON.stringify({ exp })).toString('base64url'), 'sig'].join('.');
-const garmin = { tokenCalls: 0, rejectNextGet: false, paths: [] };
+const garmin = { tokenCalls: 0, rejectNextGet: false, throttleNext: 0, paths: [], inFlight: 0, maxInFlight: 0 };
 let fake, baseUrl;
 
 // A small real FIT activity: 100 one-second records and two laps, zipped like Garmin's download.
@@ -38,7 +38,16 @@ before(async () => {
       garmin.rejectNextGet = false;
       return res.writeHead(401).end();
     }
+    if (garmin.throttleNext > 0) {
+      garmin.throttleNext--;
+      return res.writeHead(429, { 'retry-after': '0' }).end();
+    }
     const path = req.url.split('?')[0];
+    if (path.startsWith('/usersummary-service/stats/steps/')) { // slow, to measure overlap; later months answer first
+      const start = path.split('/').at(-2);
+      garmin.maxInFlight = Math.max(garmin.maxInFlight, ++garmin.inFlight);
+      return setTimeout(() => { garmin.inFlight--; res.end(JSON.stringify([{ calendarDate: start }])); }, 160 - 10 * Number(start.slice(5, 7)));
+    }
     if (path.startsWith('/download-service/')) return res.end(zip);
     if (path === '/hrv-service/hrv/2026-12-02') return res.writeHead(404).end(); // a day the watch was not worn
     if (path.startsWith('/hrv-service/hrv/2026-12-0')) return res.end(JSON.stringify({ hrvSummary: { lastNightAvg: 50 } }));
@@ -96,12 +105,49 @@ test('a wrong or missing key gives the user fix-it steps', async () => {
   }
 });
 
+test('once part of a long pull fails, the queued rest is skipped, not sent', async () => {
+  const s = startServer('bad-key');
+  const before = garmin.tokenCalls;
+  const r = await s.call('get_health_data', { metric: 'stress', start_date: '2025-12-01', end_date: '2026-11-30' }); // 14 chunks
+  assert.match(r.content[0].text, /Create Key/);
+  await new Promise((resolve) => setTimeout(resolve, 300)); // requests left running would land after the reply
+  assert.equal(garmin.tokenCalls - before, 1); // not one sign-in per wave of 6
+  s.stop();
+});
+
 test('long ranges are split into 28-day requests and merged', async () => {
   const s = startServer('good-key');
   const r = await s.call('get_health_data', { metric: 'stress', start_date: '2026-10-01', end_date: '2026-11-29' });
   assert.ok(!r.isError);
   assert.equal(data(r).length, 3); // 60 days -> 3 requests, arrays concatenated
   s.stop();
+});
+
+test('a year of data is fetched in parallel, at most 6 requests at once, in date order', async () => {
+  const s = startServer('good-key');
+  garmin.maxInFlight = 0;
+  const r = await s.call('get_health_data', { metric: 'steps', start_date: '2025-12-01', end_date: '2026-11-30' });
+  assert.ok(!r.isError, r.content[0].text);
+  const starts = data(r).map((x) => x.calendarDate);
+  assert.equal(starts.length, 14); // 365 days -> 14 chunks of 28
+  assert.deepEqual(starts, [...starts].sort());
+  assert.equal(garmin.maxInFlight, 6); // 1 if the chunks ran one after another
+  s.stop();
+});
+
+test('a busy Garmin (429) is retried a few times, then reported', async () => {
+  const s = startServer('good-key');
+  try {
+    garmin.throttleNext = 2;
+    const r = await s.call('list_activities');
+    assert.ok(!r.isError, r.content[0].text);
+    assert.equal(garmin.throttleNext, 0);
+    garmin.throttleNext = 3;
+    assert.match((await s.call('list_activities')).content[0].text, /limiting requests/);
+  } finally {
+    garmin.throttleNext = 0;
+    s.stop();
+  }
 });
 
 test('array positions survive compaction', async () => {

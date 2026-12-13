@@ -125,19 +125,18 @@ server.registerTool(
       const days = daysBetween(start, end, MAX_RANGE_DAYS);
       if (RANGE_METRICS[metric]) {
         if (days.length > MAX_RANGE_DAYS) throw new GarminError(`Ask for at most ${MAX_RANGE_DAYS} days at a time.`);
-        const parts = [];
-        for (let i = 0; i < days.length; i += CHUNK_DAYS) {
-          const s = days[i], e = days[Math.min(i + CHUNK_DAYS, days.length) - 1];
-          parts.push([`${s}/${e}`, await garmin.get(...RANGE_METRICS[metric](s, e))]);
-        }
+        const chunks = [];
+        for (let i = 0; i < days.length; i += CHUNK_DAYS) chunks.push([days[i], days[Math.min(i + CHUNK_DAYS, days.length) - 1]]);
+        // Chunks are fetched in parallel (the client caps how many at once) and kept in date order.
+        const values = await getAll(chunks.map(([s, e]) => RANGE_METRICS[metric](s, e)));
+        const parts = chunks.map(([s, e], i) => [`${s}/${e}`, values[i]]);
         if (parts.length === 1) return parts[0][1];
         return parts.every(([, p]) => Array.isArray(p)) ? parts.flatMap(([, p]) => p) : Object.fromEntries(parts);
       }
       const { maxDays, req } = DAY_METRICS[metric];
       if (days.length > maxDays) throw new GarminError(`${metric} is detailed per-day data: ask for at most ${maxDays} days at a time.`);
-      const out = {};
-      for (const d of days) out[d] = await garmin.get(...req(d)).catch(nullIfNoData); // a day without data must not sink the rest
-      return out;
+      const values = await getAll(days.map(req), nullIfNoData); // a day without data must not sink the rest
+      return Object.fromEntries(days.map((d, i) => [d, values[i]]));
     }),
 );
 
@@ -210,6 +209,14 @@ function activitySamples(bytes, points) {
       altitude_m: r2(r.enhancedAltitude ?? r.altitude), distance_m: r2(r.distance),
     })),
   };
+}
+
+// Fetches [path, params] requests in parallel (the client caps how many at once), results in input order.
+// Once one fails, the ones still queued are skipped instead of sent.
+function getAll(requests, onError = (err) => { throw err; }) {
+  const ac = new AbortController();
+  return Promise.all(requests.map(([path, params]) =>
+    garmin.get(path, params, ac.signal).catch(onError).catch((err) => { ac.abort(); throw err; })));
 }
 
 const nullIfNoData = (err) => {
