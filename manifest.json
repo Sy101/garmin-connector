@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "garmin-connector",
   "display_name": "Garmin Connect",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Let Claude read your own Garmin Connect data: workouts, sleep, HRV, Body Battery, stress, heart rate and more.",
   "long_description": "Connects Claude to your own Garmin Connect account through Garmin's official Personal API. It is read-only and runs on your computer. There is no server of ours in between: when you ask Claude something, the data goes from Garmin to Claude (Anthropic) to answer you. Works in Claude Desktop only.\n\n**Setup (2 minutes):** sign in at connect.garmin.com/app/settings/personalApiToken, click **Create Key**, accept the terms, choose **1 year**, copy the key and paste it below. Garmin emails you a week before the key expires; then create a new one, paste it into this extension's settings, and switch the extension off and on again.",
   "author": { "name": "Garmin Connector contributors" },

@@ -35,7 +35,7 @@ const DAY_METRICS = {
 };
 
 const server = new McpServer(
-  { name: 'garmin-connector', version: '0.3.0' },
+  { name: 'garmin-connector', version: '0.4.0' },
   {
     instructions:
       "These tools read the user's own Garmin Connect data (activities, laps, heart rate and pace over a workout, sleep, HRV, Body Battery, stress and more), read-only. " +

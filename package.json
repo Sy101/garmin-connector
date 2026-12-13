@@ -1,6 +1,6 @@
 {
   "name": "garmin-connector",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Claude Desktop extensions that let Claude read your own Garmin Connect and TrainingPeaks data.",
   "type": "module",
