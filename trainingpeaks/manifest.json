@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "trainingpeaks-connector",
   "display_name": "TrainingPeaks",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Let Claude read your TrainingPeaks plan and training history: planned workouts, TSS, fitness/fatigue/form, comments and metrics.",
-  "long_description": "Connects Claude to your own TrainingPeaks data. TrainingPeaks has no API for individuals, so this uses two things a Premium athlete already has:\n\n1. **Calendar link** (planned workouts, always up to date): in TrainingPeaks on the web open **Settings > Account > Calendar**, copy the link and paste it below.\n2. **Export Data** (training history): in TrainingPeaks open **Settings > Export Data**, export the last 12 months and leave the files in your Downloads folder. The extension finds the newest export by itself. Export again whenever you want Claude to see newer history.\n\nRead-only, runs on your computer. There is no server of ours in between: when you ask Claude something, the data goes to Claude (Anthropic) to answer you. Works in Claude Desktop only. Requires TrainingPeaks Premium.",
+  "long_description": "Connects Claude to your own TrainingPeaks data. TrainingPeaks has no API for individuals, so this uses two things a Premium athlete already has:\n\n1. **Calendar link** (planned workouts, updated by TrainingPeaks within a day): on trainingpeaks.com click your name (top right) > **Settings > Account > Calendar**, copy the link and paste it below.\n2. **Export Data** (training history): in TrainingPeaks open **Settings > Export Data**, export **Workout Summary** and **Custom Metrics** for the last 12 months, and leave the files in your Downloads folder. The extension finds the newest export by itself. Export again whenever you want Claude to see newer history.\n\nRead-only, runs on your computer. There is no server of ours in between: when you ask Claude something, the data goes to Claude (Anthropic) to answer you. Works in Claude Desktop only. Requires TrainingPeaks Premium.",
   "author": { "name": "Garmin Connector contributors" },
   "server": {
     "type": "node",
@@ -35,8 +35,7 @@
     "tp_export_folder": {
       "type": "directory",
       "title": "Export folder",
-      "description": "Where your TrainingPeaks exports are saved. Leave it as your Downloads folder unless you move them somewhere else.",
-      "default": "${HOME}/Downloads",
+      "description": "Leave empty to use your Downloads folder. Only pick a folder here if you save your TrainingPeaks exports somewhere else.",
       "required": false
     }
   },

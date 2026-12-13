@@ -20,7 +20,7 @@ npm run pack  # tests, validates both manifests, writes dist/garmin-connector.mc
 ```
 
 **To release:**
-1. Bump `version` in `manifest.json`, `trainingpeaks/manifest.json`, `package.json`, `src/server.js` and `src/trainingpeaks.js`.
+1. Bump `version` in the manifest and server of the extension that changed (`manifest.json` + `src/server.js`, or `trainingpeaks/manifest.json` + `src/trainingpeaks.js`).
 2. Run `npm run pack`.
 3. Run `gh release create vX.Y.Z dist/garmin-connector.mcpb dist/trainingpeaks.mcpb`.
 
@@ -31,7 +31,7 @@ Every release must include **both** files, because each download link points at 
 - `src/server.js`: the Garmin MCP server (six read-only tools). Activity files (FIT) are read with Garmin's `@garmin/fitsdk`.
 - `src/trainingpeaks.js`: the TrainingPeaks MCP server (four read-only tools):
   - The iCal feed is parsed for planned workouts.
-  - TrainingPeaks export CSVs are found in the export folder by their column names.
+  - TrainingPeaks' own export files (`WorkoutExport-*`, `MetricsExport-*`) are read from the export folder, Downloads by default. Several exports are merged, with the newest winning per day.
   - CTL/ATL/TSB are computed from TSS.
 - `src/shared.js`: helpers both servers use.
 - `manifest.json` and `trainingpeaks/manifest.json`: the extension manifests. Secrets are stored by Claude Desktop as sensitive settings.
