@@ -5,12 +5,14 @@
   "description": "Claude Desktop extension that lets Claude read your own Garmin Connect data through Garmin's official Personal API.",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/server.js --bundle --platform=node --format=esm --target=node18 --outfile=server/index.mjs --banner:js=\"import{createRequire}from'module';const require=createRequire(import.meta.url);\"",
+    "build": "esbuild src/server.js --bundle --platform=node --format=esm --target=node20 --outfile=server/index.mjs --banner:js=\"import{createRequire as __cjsRequire}from'module';const require=__cjsRequire(import.meta.url);\"",
     "test": "npm run build && node --test",
     "pack": "npm test && mcpb validate manifest.json && mcpb pack . dist/garmin-connector.mcpb"
   },
   "dependencies": {
+    "@garmin/fitsdk": "^21.223.0",
     "@modelcontextprotocol/server": "^2.5.0",
+    "fflate": "^0.8.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {

@@ -1,4 +1,4 @@
-# The bundle needs only manifest.json and the self-contained server/index.js.
+# The bundle needs only manifest.json and the self-contained server/index.mjs.
 src/
 test/
 docs/

@@ -2,6 +2,8 @@
 
 This takes about 5 minutes, once. After that, you can ask Claude about your workouts, sleep and health, and it reads the answers from your Garmin account.
 
+It works in the **Claude Desktop app** on your computer. It does not work on the claude.ai website or in the phone app.
+
 **You need:**
 - A Mac or Windows computer
 - Your Garmin Connect email and password
@@ -25,7 +27,7 @@ This key lets Claude read your Garmin data. It can only read; it can't change an
 
 ## Step 3: Install the Garmin extension in Claude
 1. Double-click **garmin-connector.mcpb**. Claude Desktop opens and shows an install window.
-   - If nothing happens: open Claude Desktop, go to **Settings → Extensions**, and drag the file into that window.
+   - If nothing happens: open Claude Desktop and go to **Settings → Extensions** (in some versions, **Settings → Desktop app → Extensions**). Then either drag the file into that window, or use **Advanced settings → Install Extension…** and pick the file.
 2. Click **Install**.
 3. When it asks for the **Garmin Personal API key**, paste the key from step 2 and save.
 4. Make sure the extension is switched **on**.
@@ -41,15 +43,16 @@ The first time, Claude asks for permission to use Garmin. Choose **Allow** (or "
 ## Once a year
 Garmin emails you about a week before the key expires. When that happens:
 1. Do step 2 again to make a new key.
-2. In Claude Desktop, open **Settings → Extensions → Garmin Connect → Configure**.
-3. Paste the new key and save.
+2. In Claude Desktop, open **Settings → Extensions** and click **Garmin Connect**.
+3. Paste the new key into its settings and save.
+4. Switch the extension **off and on again** (or quit and reopen Claude Desktop), so the new key is used.
 
 ## If something goes wrong
 
 | What you see | What to do |
 |---|---|
-| Claude says the Garmin key was not accepted | The key is mistyped or expired. Make a new one (step 2) and paste it (see "Once a year"). |
+| Claude says the Garmin key was not accepted | The key is mistyped or expired. Make a new one (step 2) and paste it in (see "Once a year"), including switching the extension off and on. |
 | Claude doesn't seem to know about Garmin | Check that the extension is switched on in **Settings → Extensions**. Then start a new chat. |
 | "Could not reach Garmin" | Check your internet connection and try again. |
 
-**Privacy:** the extension runs only on your computer. Your data goes from Garmin directly into your own Claude conversation, and no other server sees it. To stop it, delete the key on the Garmin page from step 2, or remove the extension in Claude.
+**Privacy:** the extension runs on your computer, and there is no server of ours in between. When you ask Claude something, the data it needs goes from Garmin to Claude (Anthropic) to answer you, under your own Claude account and its privacy settings. Your key is kept in your computer's secure storage. To stop it, delete the key on the Garmin page from step 2, or remove the extension in Claude.

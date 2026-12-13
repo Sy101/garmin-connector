@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "garmin-connector",
   "display_name": "Garmin Connect",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Let Claude read your own Garmin Connect data: workouts, sleep, HRV, Body Battery, stress, heart rate and more.",
-  "long_description": "Connects Claude to your own Garmin Connect account through Garmin's official Personal API. It is read-only and runs on your computer: your data goes straight from Garmin to your Claude, through no other server.\n\n**Setup (2 minutes):** sign in at connect.garmin.com/app/settings/personalApiToken, click **Create Key**, accept the terms, choose **1 year**, copy the key and paste it below. Garmin emails you a week before the key expires; then create a new one and paste it in Settings > Extensions > Garmin Connect.",
+  "long_description": "Connects Claude to your own Garmin Connect account through Garmin's official Personal API. It is read-only and runs on your computer. There is no server of ours in between: when you ask Claude something, the data goes from Garmin to Claude (Anthropic) to answer you. Works in Claude Desktop only.\n\n**Setup (2 minutes):** sign in at connect.garmin.com/app/settings/personalApiToken, click **Create Key**, accept the terms, choose **1 year**, copy the key and paste it below. Garmin emails you a week before the key expires; then create a new one, paste it into this extension's settings, and switch the extension off and on again.",
   "author": { "name": "Garmin Connector contributors" },
   "server": {
     "type": "node",
@@ -17,9 +17,11 @@
   },
   "tools": [
     { "name": "list_activities", "description": "List your recorded workouts and activities" },
-    { "name": "get_activity", "description": "Full details of one activity" },
+    { "name": "get_activity", "description": "Summary of one activity" },
+    { "name": "get_activity_samples", "description": "Laps and heart rate, pace and power over a workout" },
     { "name": "get_health_data", "description": "Daily sleep, HRV, Body Battery, stress, steps, heart rate, VO2 max, weight and more" },
-    { "name": "get_profile", "description": "Your Garmin profile and heart rate zones" }
+    { "name": "get_profile", "description": "Your Garmin profile and heart rate zones" },
+    { "name": "garmin_api_get", "description": "Any other read-only Garmin Personal API data" }
   ],
   "user_config": {
     "garmin_api_key": {
@@ -32,8 +34,9 @@
   },
   "keywords": ["garmin", "fitness", "health", "training", "sleep"],
   "license": "Apache-2.0",
+  "privacy_policies": ["https://www.garmin.com/en-US/privacy/connect/", "https://www.anthropic.com/legal/privacy"],
   "compatibility": {
     "platforms": ["darwin", "win32"],
-    "runtimes": { "node": ">=18.0.0" }
+    "runtimes": { "node": ">=20.0.0" }
   }
 }
