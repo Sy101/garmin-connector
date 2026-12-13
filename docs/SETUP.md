@@ -61,3 +61,25 @@ Garmin emails you about a week before the key expires. When that happens:
 | "Could not reach Garmin" | Check your internet connection and try again. |
 
 **Privacy:** the extension runs on your computer, and there is no server of ours in between. When you ask Claude something, the data it needs goes from Garmin to Claude (Anthropic) to answer you, under your own Claude account and its privacy settings. Your key is kept in your computer's secure storage. To stop it, delete the key on the Garmin page from step 2, or remove the extension in Claude.
+
+## Using Garmin inside a Project
+In a normal chat, Garmin works straight away. In a **Project**, Claude does its work in the cloud by default. It can't reach the extension on your computer from there, so it acts as if Garmin isn't installed. The fix is to ask Claude to do that work on your computer instead.
+
+**Once:** turn it on
+1. Update Claude Desktop: **Claude → Check for Updates** on a Mac, **Help → Check for Updates** on Windows.
+2. Open **Settings → Code**. Switch on **Let your phone and claude.ai start sessions here**.
+3. When it asks for a folder, pick any folder. An empty folder called "Garmin" in your Documents is fine.
+4. Optional: switch on **Keep this computer awake**, so a long task doesn't stop when your screen goes dark.
+
+**Each time:** in a Project
+1. Click **+** and choose **Work in a local folder**, or just start your message with "Run this on my computer:".
+2. If Claude asks to work in a folder on your computer, click **Allow once**.
+3. A **laptop icon** at the top shows that this work runs on your computer. Now ask about your Garmin data as usual.
+
+**Good to know**
+- You need a paid Claude plan (Pro, Max or Ultra; on Team or Enterprise, your admin has to allow it).
+- Keep your computer awake with Claude Desktop open while Claude works. If it goes to sleep, the work pauses until you're back.
+- You have to ask for "on my computer" in each new piece of work in a Project. Normal chats don't need this.
+- The same steps make the TrainingPeaks extension work in Projects too.
+- If your Project shows only a list of chats (no "threads" or "Overview"), it's an older-style Project. There, open the chat's **+** menu, go to **Connectors**, and switch **Garmin Connect** on.
+- If Garmin still doesn't show up on your computer, quit and reopen Claude Desktop and try again. If that doesn't help, let us know.
