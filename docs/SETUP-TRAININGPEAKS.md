@@ -11,9 +11,11 @@ TrainingPeaks has no direct way for apps to read your data. This extension uses 
 - an **export** of your training history, which you redo now and then
 
 ## Step 1: Copy your TrainingPeaks calendar link
-1. Go to **trainingpeaks.com** in your web browser and sign in.
+1. Open **[app.trainingpeaks.com](https://app.trainingpeaks.com)** and sign in.
 2. Click your **name** (top right), then **Settings → Account → Calendar**.
 3. Copy the calendar link. It starts with `webcal://`.
+
+Need pictures? TrainingPeaks' own help page shows where it is: [Sync your TrainingPeaks calendar](https://help.trainingpeaks.com/hc/en-us/articles/204072184).
 
 Keep this link private: anyone who has it can see your training calendar.
 
@@ -33,10 +35,12 @@ It goes to your **Downloads** folder. If your browser asks whether to keep the f
 4. Save, and make sure the extension is switched **on**.
 
 ## Step 4: Export your training history
-1. On trainingpeaks.com, click your **name** (top right), then **Settings → Export Data**.
+1. Open **[app.trainingpeaks.com](https://app.trainingpeaks.com)**, click your **name** (top right), then **Settings**, and scroll down to **Export Data**.
 2. Choose the **last 12 months**. TrainingPeaks doesn't allow more than that at once.
 3. Export **Workout Summary** and **Custom Metrics**. You don't need **Workout Files**: it's very large and not used.
 4. The files land in your **Downloads** folder.
+
+Need pictures? TrainingPeaks' own help page shows where it is: [Data Export](https://help.trainingpeaks.com/hc/en-us/articles/204985370-Data-Export).
 
 That's all. You don't need to open, unzip or move them, because the extension finds the exports by itself.
 
