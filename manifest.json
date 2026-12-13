@@ -1,0 +1,39 @@
+{
+  "manifest_version": "0.3",
+  "name": "garmin-connector",
+  "display_name": "Garmin Connect",
+  "version": "0.1.0",
+  "description": "Let Claude read your own Garmin Connect data: workouts, sleep, HRV, Body Battery, stress, heart rate and more.",
+  "long_description": "Connects Claude to your own Garmin Connect account through Garmin's official Personal API. It is read-only and runs on your computer: your data goes straight from Garmin to your Claude, through no other server.\n\n**Setup (2 minutes):** sign in at connect.garmin.com/app/settings/personalApiToken, click **Create Key**, accept the terms, choose **1 year**, copy the key and paste it below. Garmin emails you a week before the key expires; then create a new one and paste it in Settings > Extensions > Garmin Connect.",
+  "author": { "name": "Garmin Connector contributors" },
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.mjs"],
+      "env": { "GARMIN_PERSONAL_API_KEY": "${user_config.garmin_api_key}" }
+    }
+  },
+  "tools": [
+    { "name": "list_activities", "description": "List your recorded workouts and activities" },
+    { "name": "get_activity", "description": "Full details of one activity" },
+    { "name": "get_health_data", "description": "Daily sleep, HRV, Body Battery, stress, steps, heart rate, VO2 max, weight and more" },
+    { "name": "get_profile", "description": "Your Garmin profile and heart rate zones" }
+  ],
+  "user_config": {
+    "garmin_api_key": {
+      "type": "string",
+      "title": "Garmin Personal API key",
+      "description": "Get it at connect.garmin.com/app/settings/personalApiToken: click Create Key, accept the terms, choose 1 year, then copy the key and paste it here.",
+      "sensitive": true,
+      "required": true
+    }
+  },
+  "keywords": ["garmin", "fitness", "health", "training", "sleep"],
+  "license": "Apache-2.0",
+  "compatibility": {
+    "platforms": ["darwin", "win32"],
+    "runtimes": { "node": ">=18.0.0" }
+  }
+}

@@ -1,5 +1,7 @@
 # Plan v2: Garmin connector for Claude (TrainingPeaks parked)
 
+> **Update 2026-12-13: on hold.** We chose a local Claude Desktop extension instead (see README and `docs/SETUP.md`). Each user installs it and pastes their own Garmin Personal API key, so there's no server, no Garmin partner approval and no stored data. Its limit is that it works in Claude Desktop only, not in claude.ai web or mobile. This plan applies again if web or mobile access is needed.
+
 _Revised 2026-12-13 after `docs/reviews/2026-12-13-plan-review.md`. **[A]** marks an assumption not yet confirmed; all are listed in §10._
 
 ## Changes from v1
