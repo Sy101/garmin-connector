@@ -1,13 +1,13 @@
 {
   "name": "garmin-connector",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Claude Desktop extension that lets Claude read your own Garmin Connect data through Garmin's official Personal API.",
+  "description": "Claude Desktop extensions that let Claude read your own Garmin Connect and TrainingPeaks data.",
   "type": "module",
   "scripts": {
-    "build": "esbuild src/server.js --bundle --platform=node --format=esm --target=node20 --outfile=server/index.mjs --banner:js=\"import{createRequire as __cjsRequire}from'module';const require=__cjsRequire(import.meta.url);\"",
-    "test": "npm run build && node --test",
-    "pack": "npm test && mcpb validate manifest.json && mcpb pack . dist/garmin-connector.mcpb"
+    "build": "esbuild server/index=src/server.js trainingpeaks/server/index=src/trainingpeaks.js --bundle --platform=node --format=esm --target=node20 --outdir=. --out-extension:.js=.mjs --banner:js=\"import{createRequire as __cjsRequire}from'module';const require=__cjsRequire(import.meta.url);\"",
+    "test": "npm run build && node --test test/*.test.js",
+    "pack": "npm test && mcpb validate manifest.json && mcpb validate trainingpeaks/manifest.json && mcpb pack . dist/garmin-connector.mcpb && mcpb pack trainingpeaks dist/trainingpeaks.mcpb"
   },
   "dependencies": {
     "@garmin/fitsdk": "^21.223.0",

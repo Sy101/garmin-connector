@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
+import { startMcp, killAll, data } from './mcp-client.js';
 import { once } from 'node:events';
 import { Encoder, Profile } from '@garmin/fitsdk';
 import { zipSync } from 'fflate';
@@ -50,33 +50,8 @@ before(async () => {
   await once(fake, 'listening');
   baseUrl = `http://127.0.0.1:${fake.address().port}`;
 });
-const children = [];
-after(() => { children.forEach((c) => c.kill()); fake.closeAllConnections(); fake.close(); });
-
-function startServer(apiKey) {
-  const child = spawn(process.execPath, ['server/index.mjs'], {
-    env: { ...process.env, GARMIN_PERSONAL_API_KEY: apiKey, GARMIN_PERSONAL_API_BASE_URL: baseUrl },
-    stdio: ['pipe', 'pipe', 'inherit'],
-  });
-  children.push(child); // killed in after() even when a test fails early
-  const pending = new Map();
-  let buf = '', id = 0;
-  child.stdout.on('data', (d) => {
-    buf += d;
-    for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) {
-      const msg = JSON.parse(buf.slice(0, i));
-      pending.get(msg.id)?.(msg);
-    }
-  });
-  child.on('exit', () => pending.forEach((resolve) => resolve({ result: { isError: true, content: [{ text: 'server exited' }] } }))); // fail fast, don't hang
-  const send = (m) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
-  const rpc = (method, params) => new Promise((resolve) => { pending.set(++id, resolve); send({ id, method, params }); });
-  const ready = rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
-    .then(() => send({ method: 'notifications/initialized' }));
-  const call = async (name, args = {}) => { await ready; return (await rpc('tools/call', { name, arguments: args })).result; };
-  return { call, list: async () => { await ready; return (await rpc('tools/list')).result; }, stop: () => child.kill() };
-}
-const data = (r) => JSON.parse(r.content[0].text).data;
+after(() => { killAll(); fake.closeAllConnections(); fake.close(); });
+const startServer = (apiKey) => startMcp('server/index.mjs', { GARMIN_PERSONAL_API_KEY: apiKey, GARMIN_PERSONAL_API_BASE_URL: baseUrl });
 
 test('lists the six tools, all read-only', async () => {
   const s = startServer('good-key');

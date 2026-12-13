@@ -2,6 +2,8 @@
 // 24-hour bearer token (kept in memory only) and does read-only GETs.
 // Endpoints and auth follow Garmin's own client: github.com/garmin/connect-personal-api-python
 
+import { UserError } from './shared.js';
+
 const BASE_URL = (process.env.GARMIN_PERSONAL_API_BASE_URL || 'https://personal.connectapi.garmin.com').replace(/\/+$/, '');
 const TOKEN_PATH = '/personalapitoken-service/personal-api/personal-api-key/token';
 const REFRESH_WINDOW_MS = 60 * 60 * 1000; // renew a token that has under an hour left, like Garmin's client
@@ -15,12 +17,7 @@ const HOW_TO_FIX =
   '4) switch the extension off and on again (or restart Claude Desktop) so the new key is used.';
 const BAD_KEY = `Garmin did not accept the key: it is mistyped, expired, or was deleted. ${HOW_TO_FIX}`;
 
-export class GarminError extends Error {
-  constructor(message, status) {
-    super(message);
-    this.status = status;
-  }
-}
+export class GarminError extends UserError {}
 
 export function createGarminClient(apiKey, { fetchImpl = fetch, now = Date.now } = {}) {
   const key = (apiKey ?? '').trim();

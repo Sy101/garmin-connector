@@ -4,8 +4,8 @@ import * as z from 'zod';
 import { unzipSync } from 'fflate';
 import { Decoder, Stream } from '@garmin/fitsdk';
 import { createGarminClient, GarminError } from './garmin.js';
+import { READ_ONLY, day, run, daysBetween, shiftDate, localDate } from './shared.js';
 
-const MAX_CHARS = 80_000; // well inside Claude Desktop's ~150k-character tool-result limit
 const CHUNK_DAYS = 28; // smallest per-request window reported for Garmin range endpoints; longer ranges are split
 const MAX_RANGE_DAYS = 366;
 
@@ -35,7 +35,7 @@ const DAY_METRICS = {
 };
 
 const server = new McpServer(
-  { name: 'garmin-connector', version: '0.2.0' },
+  { name: 'garmin-connector', version: '0.3.0' },
   {
     instructions:
       "These tools read the user's own Garmin Connect data (activities, laps, heart rate and pace over a workout, sleep, HRV, Body Battery, stress and more), read-only. " +
@@ -44,16 +44,11 @@ const server = new McpServer(
   },
 );
 
-const day = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD')
-  .refine((d) => !Number.isNaN(Date.parse(`${d}T12:00:00Z`)) && shiftDate(d, 0) === d, 'Not a real calendar date');
 const range = {
   start_date: day.optional().describe('First day, YYYY-MM-DD. Default: 6 days before end_date.'),
   end_date: day.optional().describe('Last day, YYYY-MM-DD. Default: today.'),
 };
 const activityId = z.string().regex(/^\d+$/, 'Numeric activityId').describe('The activityId from list_activities.');
-const READ_ONLY = { readOnlyHint: true, openWorldHint: true };
 
 server.registerTool(
   'list_activities',
@@ -127,7 +122,7 @@ server.registerTool(
   ({ metric, start_date, end_date }) =>
     run(async () => {
       const { start, end } = resolveRange(start_date, end_date);
-      const days = daysBetween(start, end);
+      const days = daysBetween(start, end, MAX_RANGE_DAYS);
       if (RANGE_METRICS[metric]) {
         if (days.length > MAX_RANGE_DAYS) throw new GarminError(`Ask for at most ${MAX_RANGE_DAYS} days at a time.`);
         const parts = [];
@@ -222,52 +217,11 @@ const nullIfNoData = (err) => {
   throw err;
 };
 
-// Runs a tool body and turns the result or a GarminError into an MCP tool result.
-async function run(fn) {
-  try {
-    let text = JSON.stringify({ today: localDate(new Date()), data: compact(await fn()) ?? null });
-    if (text.length > MAX_CHARS) text = text.slice(0, MAX_CHARS) + '\n[TRUNCATED: result too large. Ask for a shorter date range or fewer items.]';
-    return { content: [{ type: 'text', text }] };
-  } catch (err) {
-    if (!(err instanceof GarminError)) console.error(err); // stderr goes to Claude Desktop's MCP log
-    return { content: [{ type: 'text', text: err instanceof GarminError ? err.message : `Unexpected error: ${err.message}` }], isError: true };
-  }
-}
-
 function resolveRange(start, end) {
   const e = end ?? localDate(new Date());
   const s = start ?? shiftDate(e, -6);
   if (s > e) throw new GarminError('start_date is after end_date.');
   return { start: s, end: e };
-}
-
-function daysBetween(start, end) {
-  const out = [];
-  for (let d = start; d <= end && out.length <= MAX_RANGE_DAYS; d = shiftDate(d, 1)) out.push(d);
-  return out;
-}
-
-function shiftDate(isoDay, n) {
-  const d = new Date(`${isoDay}T12:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
-}
-
-const localDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-
-// Drops null and empty fields from objects to save space. Array items are kept in place
-// (as null if empty), because Garmin uses array positions as columns, e.g. [timestamp, value].
-function compact(v) {
-  if (Array.isArray(v)) return v.map((x) => compact(x) ?? null);
-  if (v && typeof v === 'object' && !(v instanceof Date)) {
-    const o = {};
-    for (const [k, x] of Object.entries(v)) {
-      const c = compact(x);
-      if (c !== undefined) o[k] = c;
-    }
-    return Object.keys(o).length ? o : undefined;
-  }
-  return v === null || v === '' ? undefined : v;
 }
 
 await server.connect(new StdioServerTransport());

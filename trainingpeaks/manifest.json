@@ -1,0 +1,50 @@
+{
+  "manifest_version": "0.3",
+  "name": "trainingpeaks-connector",
+  "display_name": "TrainingPeaks",
+  "version": "0.3.0",
+  "description": "Let Claude read your TrainingPeaks plan and training history: planned workouts, TSS, fitness/fatigue/form, comments and metrics.",
+  "long_description": "Connects Claude to your own TrainingPeaks data. TrainingPeaks has no API for individuals, so this uses two things a Premium athlete already has:\n\n1. **Calendar link** (planned workouts, always up to date): in TrainingPeaks on the web open **Settings > Account > Calendar**, copy the link and paste it below.\n2. **Export Data** (training history): in TrainingPeaks open **Settings > Export Data**, export the last 12 months and leave the files in your Downloads folder. The extension finds the newest export by itself. Export again whenever you want Claude to see newer history.\n\nRead-only, runs on your computer. There is no server of ours in between: when you ask Claude something, the data goes to Claude (Anthropic) to answer you. Works in Claude Desktop only. Requires TrainingPeaks Premium.",
+  "author": { "name": "Garmin Connector contributors" },
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.mjs"],
+      "env": {
+        "TP_CALENDAR_LINK": "${user_config.tp_calendar_link}",
+        "TP_EXPORT_DIR": "${user_config.tp_export_folder}"
+      }
+    }
+  },
+  "tools": [
+    { "name": "tp_planned_workouts", "description": "Planned workouts from your TrainingPeaks calendar" },
+    { "name": "tp_workouts", "description": "Completed and planned workouts with TSS, IF and comments" },
+    { "name": "tp_training_load", "description": "Fitness (CTL), fatigue (ATL) and form (TSB)" },
+    { "name": "tp_metrics", "description": "Metrics such as HRV, sleep, weight and mood" }
+  ],
+  "user_config": {
+    "tp_calendar_link": {
+      "type": "string",
+      "title": "Calendar link",
+      "description": "In TrainingPeaks on the web: Settings > Account > Calendar. Copy the link (it starts with webcal://) and paste it here.",
+      "sensitive": true,
+      "required": false
+    },
+    "tp_export_folder": {
+      "type": "directory",
+      "title": "Export folder",
+      "description": "Where your TrainingPeaks exports are saved. Leave it as your Downloads folder unless you move them somewhere else.",
+      "default": "${HOME}/Downloads",
+      "required": false
+    }
+  },
+  "keywords": ["trainingpeaks", "training", "tss", "endurance", "coaching"],
+  "license": "Apache-2.0",
+  "privacy_policies": ["https://www.trainingpeaks.com/privacy-policy/", "https://www.anthropic.com/legal/privacy"],
+  "compatibility": {
+    "platforms": ["darwin", "win32"],
+    "runtimes": { "node": ">=20.0.0" }
+  }
+}
