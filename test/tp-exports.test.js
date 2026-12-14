@@ -8,6 +8,8 @@ import { parseCsvStrict, parseExportTable, createExportStore, EXPORT_LIMITS } fr
 import { TODAY, NOW, D, W_COLS, w, done, plan, workoutsCsv, metricsCsv, zip, tempDir, put } from './tp-exports-helpers.js';
 
 const store = (dir, opts = {}) => createExportStore({ dir, now: NOW, ...opts });
+// Combining several distinct exports needs a folder the user chose for one athlete (PLAN-1.0, identity).
+const merged = (dir, opts = {}) => store(dir, { dedicatedFolder: true, ...opts });
 const dates = (records) => records.map((r) => r.date).sort();
 const noLeak = (view, ...secrets) => {
   const s = JSON.stringify(view);
@@ -119,7 +121,7 @@ test('discovery: only recognised names, one extracted folder level, kinds read i
     await put(dir, 'bank-statement.csv', '"WorkoutDay","Amount"\n"2026-01-01","5"\n', 1);
     await put(dir, 'WorkoutFileExport-Alex.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-2), '999')]) }), 1);
     await put(dir, 'MetricsExport-Alex.zip', 'not a zip at all', 1); // must not be opened for workouts
-    const s = store(dir);
+    const s = merged(dir);
     const v = await s.read('workouts');
     assert.equal(v.kind, 'workouts');
     assert.deepEqual(dates(v.records), [D(-5), D(-4)]);
@@ -193,7 +195,7 @@ test('T2: a sparse newer export neither deletes nor double counts older rows', a
   try {
     await put(dir, 'WorkoutExport-old.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-60), '100'), done(D(-59), '100')]) }), 5);
     await put(dir, 'WorkoutExport-new.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-61), '100'), done(D(-1), '100')]) }), 0);
-    const v = await store(dir).read('workouts');
+    const v = await merged(dir).read('workouts');
     const all = [...v.records.map((r) => r.date), ...v.disputes.map((d) => d.date)].sort();
     assert.deepEqual(all, [D(-61), D(-60), D(-59), D(-1)], 'every observed day is accounted for exactly once');
     // the newer export spans D-61..D-1 yet lacks D-60/D-59: that is a difference to flag, not a deletion
@@ -209,7 +211,7 @@ test('reconcile: two sessions on one day and identical rows are kept as separate
     const rows = [done(D(-2), '40', { title: 'Swim' }), done(D(-2), '40', { title: 'Swim' }), done(D(-2), '70', { title: 'Ride' })];
     await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv(rows) }), 2);
     await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([...rows, done(D(-1), '30')]) }), 0);
-    const v = await store(dir).read('workouts');
+    const v = await merged(dir).read('workouts');
     assert.equal(v.records.filter((r) => r.date === D(-2)).length, 3);
     assert.equal(v.records.filter((r) => r.date === D(-2)).reduce((a, r) => a + r.tss, 0), 150);
     assert.equal(v.disputes.length, 0);
@@ -222,7 +224,7 @@ test('reconcile: a changed score is a dispute, excluded from records, whatever t
     try {
       await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '50'), done(D(-2), '60')]) }), ageA);
       await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '55'), done(D(-2), '60')]) }), ageB);
-      const v = await store(dir).read('workouts');
+      const v = await merged(dir).read('workouts');
       assert.deepEqual(dates(v.records), [D(-2)]);
       assert.equal(v.disputes.length, 1);
       assert.equal(v.disputes[0].kind, 'values');
@@ -231,18 +233,21 @@ test('reconcile: a changed score is a dispute, excluded from records, whatever t
   }
 });
 
-test('reconcile: a planned workout later completed, or a comment added, is an additive revision', async () => {
+// Changed from round 1: "fuller version wins" picked a winner without chronology. Review and PLAN-1.0
+// ("Match only unambiguous revisions ... Flag unresolved differences") require a dispute instead.
+test('reconcile: planned vs completed, added or cleared comments and cleared scores stay disputes', async () => {
   const { dir, cleanup } = await tempDir();
   try {
-    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([plan(D(-2)), done(D(-5), '30')]) }), 4);
-    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-2), '75', { planned: '1.5' }), done(D(-5), '30', { coach: 'Nice' })]) }), 0);
-    const v = await store(dir).read('workouts');
-    assert.equal(v.disputes.length, 0);
-    const r = Object.fromEntries(v.records.map((x) => [x.date, x]));
-    assert.equal(r[D(-2)].status, 'completed');
-    assert.equal(r[D(-2)].tss, 75);
-    assert.equal(r[D(-5)].coach_comments, 'Nice');
-    assert.ok(r[D(-2)].revision && r[D(-5)].revision);
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([plan(D(-2)), done(D(-5), '30'), done(D(-7), '20', { coach: 'Old note' }), done(D(-9), '44')]) }), 4);
+    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-2), '75', { planned: '1.5' }), done(D(-5), '30', { coach: 'Nice' }), done(D(-7), '20'), done(D(-9), '')]) }), 0);
+    for (const order of [[4, 0], [0, 4]]) {
+      await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([plan(D(-2)), done(D(-5), '30'), done(D(-7), '20', { coach: 'Old note' }), done(D(-9), '44')]) }), order[0]);
+      const v = await merged(dir).read('workouts');
+      assert.deepEqual(v.disputes.map((d) => d.date), [D(-9), D(-7), D(-5), D(-2)]);
+      assert.ok(v.disputes.every((d) => d.kind === 'values' && d.affects_completed));
+      assert.equal(v.records.length, 0);
+      assert.ok(v.records.every((r) => !r.revision));
+    }
   } finally { await cleanup(); }
 });
 
@@ -252,60 +257,106 @@ test('reconcile: an old export taken before a session was done is not evidence i
     // old export: completed up to D-10, plus a planned session on D-3 with another title
     await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-10), '40'), plan(D(-3), { title: 'Tempo' })]) }), 9);
     await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-10), '40'), done(D(-3), '65', { title: 'Tempo run', type: 'Run' })]) }), 0);
-    const v = await store(dir).read('workouts');
+    const v = await merged(dir).read('workouts');
     assert.ok(v.records.some((r) => r.date === D(-3) && r.status === 'completed' && r.tss === 65));
     assert.ok(!v.coverage.disputed_days.includes(D(-3)), 'only the plan changed');
     assert.ok(v.disputes.every((d) => !d.affects_completed));
   } finally { await cleanup(); }
 });
 
-test('coverage confirmation: resolves a removal only for that exact content, and is invalidated on replacement', async () => {
+// Changed from round 1: a confirmation no longer resolves differences between files. Review reproduced a
+// confirmed file silently removing another file's workout; PLAN-1.0 scopes confirmation to one Workout Summary.
+test('coverage confirmation: one Workout Summary only, exact content, invalidated on replacement', async () => {
   const { dir, cleanup } = await tempDir();
   try {
-    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-6), '50'), done(D(-4), '40'), done(D(-2), '30')]) }), 5);
-    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-6), '50'), done(D(-2), '30')]) }), 0);
+    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-6), '50'), done(D(-2), '30'), plan(D(3))]) }), 0);
     const s = store(dir);
-    const v1 = await s.read('workouts');
-    assert.deepEqual(v1.disputes.map((d) => d.date), [D(-4)]);
-    const b = v1.snapshots.find((x) => x.rows === 2).id;
-    const v2 = await s.read('workouts', { confirmations: [{ snapshot: b, start: D(-7), end: D(-1) }] });
-    assert.equal(v2.disputes.length, 0);
-    assert.deepEqual(dates(v2.records), [D(-6), D(-2)]);
+    const id = (await s.read('workouts')).snapshots[0].id;
+    const v2 = await s.read('workouts', { confirmations: [{ snapshot: id, start: D(-7), end: D(-1) }] });
+    assert.ok(v2.confirmations[0].accepted, 'a future planned row does not contradict a historical window');
     assert.deepEqual(v2.coverage.reliable, [{ start: D(-7), end: D(-1) }]);
-    assert.ok(v2.confirmations[0].accepted);
-    // a confirmation that contradicts the content is refused
-    const v3 = await s.read('workouts', { confirmations: [{ snapshot: b, start: D(-5), end: D(-1) }] });
-    assert.equal(v3.confirmations[0].accepted, false);
-    assert.equal(v3.disputes.length, 1);
+    assert.deepEqual(v2.coverage.gaps, []);
+    // a window that leaves out a completed workout of that file is refused
+    const v3 = await s.read('workouts', { confirmations: [{ snapshot: id, start: D(-5), end: D(-1) }] });
+    assert.deepEqual([v3.confirmations[0].accepted, v3.confirmations[0].reason], [false, 'contradicts_content']);
+    assert.deepEqual(v3.coverage.reliable, []);
+    // a confirmed window never claims days after today
+    const v5 = await s.read('workouts', { confirmations: [{ snapshot: id, start: D(-7), end: D(5) }] });
+    assert.ok(v5.confirmations[0].accepted);
+    assert.deepEqual(v5.coverage.reliable, [{ start: D(-7), end: TODAY }]);
     // replacing the file changes its content id: the old confirmation no longer applies
     await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-6), '50'), done(D(-2), '31')]) }), 0);
-    const v4 = await s.read('workouts', { confirmations: [{ snapshot: b, start: D(-7), end: D(-1) }] });
+    const v4 = await s.read('workouts', { confirmations: [{ snapshot: id, start: D(-7), end: D(-1) }] });
     assert.equal(v4.confirmations[0].accepted, false);
     assert.deepEqual(v4.coverage.reliable, []);
   } finally { await cleanup(); }
 });
 
-// ---------- athlete identity ----------
-
-test('identity: overlapping exports with no workout in common stop merging; a single file is still readable', async () => {
+test('coverage confirmation: refused when several files are present, and never deletes another file\'s workout', async () => {
   const { dir, cleanup } = await tempDir();
   try {
-    const a = [], b = [];
-    for (let n = 20; n >= 1; n -= 2) a.push(done(D(-n), '50', { hr: '140' })), b.push(done(D(-n), '80', { hr: '150', title: 'Bike ride' }));
-    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv(a) }), 1);
-    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv(b) }), 0);
+    // reviewer's reproduction: one file with a workout on day 7 confirmed for days 6-10, another file with day 9
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-7), '50')]) }), 0);
+    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-5), '60')]) }), 3);
+    const s = merged(dir);
+    const first = await s.read('workouts');
+    const a = first.snapshots.find((x) => x.observed.first === D(-7)).id;
+    const v = await s.read('workouts', { confirmations: [{ snapshot: a, start: D(-8), end: D(-4) }] });
+    assert.deepEqual([v.confirmations[0].accepted, v.confirmations[0].reason], [false, 'multiple_snapshots']);
+    assert.deepEqual(v.coverage.reliable, []);
+    assert.ok(v.records.some((r) => r.date === D(-5) && r.tss === 60) || v.disputes.some((d) => d.date === D(-5)), 'day 9 is still visible');
+    // confirmations are for Workout Summary only
+    await put(dir, 'MetricsExport-a.zip', zip({ 'metrics.csv': metricsCsv([[D(-3), 'HRV', '50']]) }));
+    const m = await s.read('metrics');
+    const mv = await s.read('metrics', { confirmations: [{ snapshot: m.snapshots[0].id, start: D(-4), end: D(-1) }] });
+    assert.equal(mv.confirmations[0].accepted, false);
+  } finally { await cleanup(); }
+});
+
+// ---------- athlete identity ----------
+
+// Changed from round 1: matching TSS/time fingerprints is no proof of one athlete. Without a common athlete
+// id, distinct files are combined only in a folder the user chose for one athlete (review, PLAN-1.0 pilot fallback).
+test('identity: distinct files without a common athlete id are not combined outside a dedicated folder', async () => {
+  const cases = {
+    disjoint: [[done(D(-20), '50')], [done(D(-3), '80')]],
+    tiny_overlap: [[done(D(-3), '50')], [done(D(-3), '80', { title: 'Bike ride' })]],
+    shared_values: [[done(D(-4), '50'), done(D(-3), '60'), done(D(-2), '70')], [done(D(-4), '50'), done(D(-3), '60'), done(D(-2), '70'), done(D(-1), '40')]],
+  };
+  for (const [name, [a, b]] of Object.entries(cases)) {
+    const { dir, cleanup } = await tempDir();
+    try {
+      await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv(a) }), 1);
+      await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv(b) }), 0);
+      const v = await store(dir).read('workouts');
+      assert.equal(v.status, 'conflict', name);
+      assert.equal(v.identity.status, 'ambiguous', name);
+      assert.equal(v.action, 'isolate_folder', name);
+      assert.equal(v.records.length, 0, `${name}: no merged totals across possible athletes`);
+      assert.equal(v.snapshots.length, 2, name);
+      const one = await store(dir).readSnapshot('workouts', v.snapshots[0].id);
+      assert.equal(one.status, 'ok', name);
+      assert.equal(one.records.length, v.snapshots[0].rows, name);
+      const ded = await merged(dir).read('workouts');
+      assert.notEqual(ded.status, 'conflict', name);
+      assert.equal(ded.identity.status, 'single', name);
+    } finally { await cleanup(); }
+  }
+});
+
+test('identity: the same athlete id in every file allows combining; an id in only some files does not', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const cols = [...W_COLS, 'AthleteId'];
+    const row = (date, who) => `${done(date, '50')},"${who}"`;
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([row(D(-5), 'id-1001')], cols) }), 1);
+    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([row(D(-2), 'id-1001')], cols) }), 0);
     const v = await store(dir).read('workouts');
-    assert.equal(v.status, 'conflict');
-    assert.equal(v.identity.status, 'ambiguous');
-    assert.equal(v.action, 'isolate_folder');
-    assert.equal(v.records.length, 0, 'no merged totals across possible athletes');
-    assert.equal(v.snapshots.length, 2);
-    const one = await store(dir).readSnapshot('workouts', v.snapshots[0].id);
-    assert.equal(one.records.length, 10);
-    // a dedicated single-athlete folder chosen by the user may combine them, with the differences flagged
-    const ded = await store(dir, { dedicatedFolder: true }).read('workouts');
-    assert.notEqual(ded.status, 'conflict');
-    assert.ok(ded.warnings.includes('disjoint_overlap'));
+    assert.equal(v.identity.status, 'single');
+    assert.deepEqual(dates(v.records), [D(-5), D(-2)]);
+    noLeak(v, 'id-1001');
+    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-2), '50')]) }), 0);
+    assert.equal((await store(dir).read('workouts')).identity.status, 'ambiguous');
   } finally { await cleanup(); }
 });
 
@@ -348,7 +399,7 @@ test('coverage: disjoint exports leave an explicit gap; unscored completed days 
   try {
     await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-30), '50'), done(D(-25), '0'), done(D(-20), '')]) }), 3);
     await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-10), '40'), done(D(-5), '45')]) }), 0);
-    const v = await store(dir).read('workouts');
+    const v = await merged(dir).read('workouts');
     assert.deepEqual(v.coverage.inferred, [{ start: D(-30), end: D(-20) }, { start: D(-10), end: D(-5) }]);
     assert.deepEqual(v.coverage.gaps, [{ start: D(-19), end: D(-11) }]);
     assert.deepEqual(v.coverage.unscored_days, [D(-20)]);
@@ -363,7 +414,7 @@ test('coverage: the audit reference days split across two exports are not one co
     await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '50', { title: 'A' }), done(D(-3), '34', { title: 'B' })]) }), 2);
     await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-1), '42')]) }), 0);
     await put(dir, 'WorkoutExport-a (1).zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '50', { title: 'A' }), done(D(-3), '34', { title: 'B' })]) }), 1);
-    const v = await store(dir).read('workouts');
+    const v = await merged(dir).read('workouts');
     assert.deepEqual(v.coverage.gaps, [{ start: D(-2), end: D(-2) }]);
     assert.equal(v.records.filter((r) => r.date === D(-3)).reduce((a, r) => a + r.tss, 0), 84, 'the duplicate copy is not counted twice');
   } finally { await cleanup(); }
@@ -374,7 +425,7 @@ test('metrics: sparse types are covered independently and a changed value is dis
   try {
     await put(dir, 'MetricsExport-a.zip', zip({ 'metrics.csv': metricsCsv([[`${D(-10)} 00:00:00`, 'HRV', '60'], [`${D(-9)} 00:00:00`, 'HRV', '61'], [`${D(-8)} 00:00:00`, 'HRV', '62']]) }), 3);
     await put(dir, 'MetricsExport-b.zip', zip({ 'metrics.csv': metricsCsv([[`${D(-12)} 00:00:00`, 'Weight', '70'], [`${D(-2)} 00:00:00`, 'Weight', '71'], [`${D(-10)} 00:00:00`, 'HRV', '60'], [`${D(-9)} 00:00:00`, 'HRV', '65']]) }), 0);
-    const v = await store(dir).read('metrics');
+    const v = await merged(dir).read('metrics');
     assert.deepEqual(v.coverage.types.HRV, { first: D(-10), last: D(-8), count: 3 });
     assert.deepEqual(v.coverage.types.Weight, { first: D(-12), last: D(-2), count: 2 });
     assert.deepEqual(v.disputes.map((d) => [d.date, d.kind]), [[D(-9), 'values']]);
@@ -440,7 +491,7 @@ test('limits: the parsed-file cache stays within its byte bound', async () => {
   try {
     const rows = Array.from({ length: 50 }, (_, i) => done(D(-i - 1), '10'));
     for (let i = 0; i < 4; i++) await put(dir, `WorkoutExport-${i}.zip`, zip({ 'workouts.csv': workoutsCsv(rows.slice(i * 10)) }), i);
-    const s = store(dir, { limits: { maxCacheBytes: 20_000 } });
+    const s = merged(dir, { limits: { maxCacheBytes: 20_000 } });
     const v = await s.read('workouts');
     assert.equal(v.records.length, 50);
     assert.ok(s.stats().cacheBytes <= 20_000);
@@ -460,7 +511,7 @@ test('24 overlapping annual exports: fast first and warm reads, then additions, 
       for (let n = 7 * i + 1; n <= 7 * i + 365; n++) rows.push(rowFor(n));
       await put(dir, `WorkoutExport-${String(i).padStart(2, '0')}.zip`, zip({ 'workouts.csv': workoutsCsv(rows) }), 7 * i);
     }
-    const s = store(dir);
+    const s = merged(dir);
     let t0 = performance.now();
     const first = await s.read('workouts');
     const firstMs = performance.now() - t0;
@@ -496,5 +547,172 @@ test('24 overlapping annual exports: fast first and warm reads, then additions, 
     const removed = await s.read('workouts');
     assert.equal(removed.changes.removed, 1);
     assert.ok(!removed.records.some((r) => r.date === TODAY));
+  } finally { await cleanup(); }
+});
+
+// ---------- round 2: evidence, ids and stricter values ----------
+
+test('evidence: past TSS-only rows (including zero) stay visible as observed scores, not completions', () => {
+  const t = parseExportTable(workoutsCsv([
+    w({ date: D(-3), tss: '0' }),
+    w({ date: D(-2), tss: '55' }),
+    w({ date: D(-1), hr: '0' }), // a zero heart rate alone is not evidence of a session
+    w({ date: D(-4), hr: '120' }),
+  ]), { today: TODAY });
+  const by = Object.fromEntries(t.rows.map((r) => [r.date, r]));
+  assert.equal(by[D(-3)].status, 'unknown');
+  assert.equal(by[D(-3)].tss, 0);
+  assert.equal(by[D(-2)].status, 'unknown');
+  assert.notEqual(by[D(-1)].status, 'completed');
+  assert.equal(by[D(-4)].status, 'completed');
+});
+
+test('evidence: coverage reports observed scores separately from completed scores', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-6), '40'), w({ date: D(-3), tss: '0' }), w({ date: D(-2), tss: '55' }), w({ date: D(2), tss: '70' })]) }));
+    const v = await store(dir).read('workouts');
+    assert.deepEqual(v.coverage.scored, { last: D(-6), count: 1 });
+    assert.deepEqual(v.coverage.observed_scores, { last: D(-2), count: 2, days: [D(-3), D(-2)] });
+    assert.ok(v.records.some((r) => r.date === D(-3) && r.tss === 0), 'a measured zero is kept');
+  } finally { await cleanup(); }
+});
+
+test('source ids: a reliable workout id matches sessions across files; an unreliable id is ignored', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const cols = [...W_COLS, 'WorkoutId'];
+    const row = (id, tss) => `${done(D(-2), tss, { title: 'Swim' })},"${id}"`;
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([row('w-1', '40'), row('w-2', '40')], cols) }), 1);
+    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([row('w-1', '40'), row('w-2', '45')], cols) }), 0);
+    const v = await merged(dir).read('workouts');
+    assert.equal(v.records.length, 1, 'the unchanged session is kept');
+    assert.equal(v.records[0].tss, 40);
+    assert.equal(v.disputes.length, 1);
+    assert.deepEqual(v.disputes[0].versions.map((x) => x.records[0].tss).sort(), [40, 45]);
+    // duplicate ids within a file are not reliable: fall back to day + type + title for every file
+    await put(dir, 'WorkoutExport-b.zip', zip({ 'workouts.csv': workoutsCsv([row('w-1', '40'), row('w-1', '45')], cols) }), 0);
+    const u = await merged(dir).read('workouts');
+    assert.equal(u.records.length, 0);
+    assert.equal(u.disputes.length, 1);
+  } finally { await cleanup(); }
+});
+
+test('dates: time suffixes are validated, punctuation and 24:00 midnight aliases are rejected', () => {
+  const bad = ['2026-12-01 99:99', '2026-12-01!', '2026-12-01 12:00:00 junk', '2026-12-01 24:00:00', '2026-12-01T', '2026-12-01 12:60', '2026-12-01 1:00'];
+  const good = ['2026-12-01', '2026-12-01 00:00:00', '2026-12-01T06:30', '2026-12-01 23:59:59.5'];
+  const t = parseExportTable(workoutsCsv([...bad, ...good].map((d) => done(d, '10'))), { today: TODAY });
+  assert.equal(t.issues.invalid_rows, bad.length);
+  assert.equal(t.rows.length, good.length);
+  assert.ok(t.rows.every((r) => r.date === '2026-12-01'));
+  const m = parseExportTable(metricsCsv([...bad, ...good].map((d) => [d, 'HRV', '50'])), { today: TODAY });
+  assert.equal(m.issues.invalid_rows, bad.length);
+});
+
+test('values: zone 0 is not a zone; bad values are counted and surface as warnings', async () => {
+  const cols = [...W_COLS, 'HRZone0Minutes', 'HRZone1Minutes'];
+  const t = parseExportTable(workoutsCsv([`${done(D(-2), '10')},"5","7"`], cols), { today: TODAY });
+  assert.deepEqual(t.rows[0].hr_zone_minutes, [7]);
+  assert.equal(t.issues.ignored_columns, 1);
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-2), 'abc'), done('2026-02-30', '5')]) }));
+    const v = await store(dir).read('workouts');
+    assert.ok(v.warnings.includes('invalid_values'));
+    assert.ok(v.warnings.includes('invalid_rows'));
+    assert.equal(v.snapshots[0].invalid_values, 1);
+  } finally { await cleanup(); }
+});
+
+// ---------- round 2: resource bounds (S3) ----------
+
+test('limits: an oversized file does not use up the scan budget of smaller valid files', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const small = (n) => zip({ 'workouts.csv': workoutsCsv([done(D(-n), '10')]) });
+    const big = zip({ 'workouts.csv': workoutsCsv(Array.from({ length: 400 }, (_, i) => done(D(-i - 20), String(i)))) }, 0);
+    await put(dir, 'WorkoutExport-big.zip', big, 0); // newest, read first
+    await put(dir, 'WorkoutExport-s1.zip', small(1), 1);
+    await put(dir, 'WorkoutExport-s2.zip', small(2), 2);
+    const cap = small(1).length + small(2).length;
+    const v = await merged(dir, { limits: { maxFileBytes: cap, maxScanBytes: cap } }).read('workouts');
+    assert.deepEqual(dates(v.records), [D(-2), D(-1)]);
+    assert.equal(v.skipped.too_large, 1);
+    assert.equal(v.skipped.scan_limit ?? 0, 0);
+    // a file that does not fit the remaining budget is skipped; a later one that fits is still read
+    const w2 = await merged(dir, { limits: { maxScanBytes: small(2).length + 1, maxFileBytes: big.length } }).read('workouts');
+    assert.ok(w2.skipped.scan_limit >= 1);
+    assert.equal(w2.records.length, 1);
+  } finally { await cleanup(); }
+});
+
+test('limits: rows are bounded while parsing, before a table is kept', () => {
+  const csv = workoutsCsv(Array.from({ length: 50 }, (_, i) => done(D(-i - 1), '10')));
+  assert.equal(parseCsvStrict(csv, { maxRows: 49 }).error, 'too_many_rows');
+  assert.equal(parseCsvStrict(csv, { maxRows: 50 }).rows.length, 50);
+  const t = parseExportTable(csv, { today: TODAY, maxRows: 49 });
+  assert.deepEqual([t.kind, t.reason], [null, 'too_many_rows']);
+});
+
+test('limits: a table larger than the row limit is skipped by reason', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '1'), done(D(-2), '1'), done(D(-1), '1')]) }));
+    const v = await store(dir, { limits: { maxRows: 2 } }).read('workouts');
+    assert.equal(v.records.length, 0);
+    assert.equal(v.status, 'partial');
+    assert.ok(v.limits_hit.includes('rows'));
+  } finally { await cleanup(); }
+});
+
+test('limits: extracted folders count every entry, and only export-named CSVs are read', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    for (let i = 0; i < 5; i++) await put(dir, `WorkoutExport-x/readme${i}.txt`, 'x');
+    await put(dir, 'WorkoutExport-x/workouts.csv', workoutsCsv([done(D(-1), '10')]));
+    const v = await store(dir, { limits: { maxEntries: 5 } }).read('workouts');
+    assert.equal(v.skipped.too_many_entries, 1);
+    assert.equal(v.records.length, 0);
+    assert.equal((await store(dir, { limits: { maxEntries: 6 } }).read('workouts')).records.length, 1);
+  } finally { await cleanup(); }
+  const other = await tempDir();
+  try {
+    // any CSV with the right columns is not enough: the entry name must be an export name too
+    await put(other.dir, 'WorkoutExport-y/notes.csv', workoutsCsv([done(D(-1), '10')]));
+    await put(other.dir, 'WorkoutExport-z.zip', zip({ 'random.csv': workoutsCsv([done(D(-2), '10')]), 'sub/dir/workouts.csv': workoutsCsv([done(D(-3), '10')]) }));
+    const v = await store(other.dir).read('workouts');
+    assert.equal(v.records.length, 0);
+    assert.equal(v.skipped.unrecognized, 2, 'an export-named archive or folder without an eligible table is reported');
+    assert.equal(v.status, 'partial');
+  } finally { await other.cleanup(); }
+});
+
+test('limits: the cache bound includes retained views', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv(Array.from({ length: 200 }, (_, i) => done(D(-i - 1), '10', { coach: 'n'.repeat(200) }))) }));
+    const roomy = store(dir);
+    await roomy.read('workouts');
+    assert.ok(roomy.stats().viewBytes > 0, 'the retained view is counted');
+    assert.ok(roomy.stats().cacheBytes >= roomy.stats().viewBytes);
+    const tight = store(dir, { limits: { maxCacheBytes: 50_000 } });
+    const v = await tight.read('workouts');
+    assert.equal(v.records.length, 200, 'answers are complete even when nothing can be retained');
+    assert.ok(tight.stats().cacheBytes <= 50_000);
+  } finally { await cleanup(); }
+});
+
+test('concurrency: simultaneous reads agree and leave the cache accounting consistent', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    for (let i = 0; i < 3; i++) await put(dir, `WorkoutExport-${i}.zip`, zip({ 'workouts.csv': workoutsCsv([done(D(-i - 1), '10'), done(D(-i - 2), '10')]) }), i);
+    const a = merged(dir), b = merged(dir);
+    const views = await Promise.all([a.read('workouts'), a.read('workouts'), a.read('metrics'), a.read('workouts')]);
+    await b.read('workouts');
+    await b.read('metrics');
+    assert.deepEqual(views[0].records, views[1].records);
+    assert.deepEqual(views[3].records, (await b.read('workouts')).records);
+    assert.equal(a.stats().cacheBytes, b.stats().cacheBytes);
+    assert.equal(a.stats().files, b.stats().files);
   } finally { await cleanup(); }
 });

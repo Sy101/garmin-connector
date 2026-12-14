@@ -42,16 +42,16 @@ test('reconcile: the result does not depend on input order or file dates', () =>
   const b = [done(D(-7), '55'), done(D(-5), '45', { planned: '1.5' }), done(D(-3), '60'), done(D(-1), '30')];
   const c = [done(D(-12), '20'), done(D(-9), '40')];
   const strip = (v) => JSON.stringify({ ...v, snapshots: v.snapshots.map(({ modified, ...s }) => s), coverage: { ...v.coverage, newest_file_modified: 0 } });
-  const one = reconcileExports('workouts', [snap('a', a, 1), snap('b', b, 2), snap('c', c, 3)], { today: TODAY });
-  const two = reconcileExports('workouts', [snap('c', c, 9e12), snap('b', b, 5), snap('a', a, 7e12)], { today: TODAY });
+  const one = reconcileExports('workouts', [snap('a', a, 1), snap('b', b, 2), snap('c', c, 3)], { today: TODAY, dedicatedFolder: true });
+  const two = reconcileExports('workouts', [snap('c', c, 9e12), snap('b', b, 5), snap('a', a, 7e12)], { today: TODAY, dedicatedFolder: true });
   assert.equal(strip(one), strip(two));
-  assert.deepEqual(one.disputes.map((d) => d.date), [D(-7)]);
-  assert.ok(one.records.some((r) => r.date === D(-5) && r.status === 'completed' && r.revision === 'additive'));
+  // planned (a) vs completed (b) on D-5 has no known chronology: a dispute, as on D-7 (round 2 change)
+  assert.deepEqual(one.disputes.map((d) => d.date), [D(-7), D(-5)]);
 });
 
 test('reconcile: a different count of identical sessions on one day is disputed, not merged or doubled', () => {
   const swim = done(D(-2), '40', { title: 'Swim' });
-  const v = reconcileExports('workouts', [snap('a', [swim, swim, done(D(-1), '10')], 1), snap('b', [swim, done(D(-1), '10')], 2)], { today: TODAY });
+  const v = reconcileExports('workouts', [snap('a', [swim, swim, done(D(-1), '10')], 1), snap('b', [swim, done(D(-1), '10')], 2)], { today: TODAY, dedicatedFolder: true });
   assert.equal(v.records.filter((r) => r.date === D(-2)).length, 0);
   assert.equal(v.disputes.length, 1);
   assert.deepEqual(v.disputes[0].versions.map((x) => x.records.length).sort(), [1, 2]);
@@ -69,4 +69,16 @@ test('reconcile: invalid or unknown confirmations are refused with a reason', ()
   ] });
   assert.deepEqual(v.confirmations.map((c) => c.reason ?? 'ok'), ['unknown_snapshot', 'invalid_dates', 'invalid_dates', 'ok', 'duplicate']);
   assert.deepEqual(v.coverage.reliable, [{ start: D(-5), end: D(-1) }]);
+});
+
+test('zip: an end-record signature inside the archive comment is not mistaken for the real one', () => {
+  const b = Buffer.from(zip({ 'a.csv': 'x,y\n1,2\n' }));
+  const e = eocd(b);
+  const fake = Buffer.concat([Buffer.from([0x50, 0x4b, 0x05, 0x06]), Buffer.alloc(18, 0xff)]); // 22 bytes, looks like an end record
+  const withComment = Buffer.concat([b, fake]);
+  withComment.writeUInt16LE(fake.length, e + 20);
+  assert.equal(readZip(withComment)[0].data.toString(), 'x,y\n1,2\n');
+  // a comment length that does not reach the end of the file is not an end record
+  const wrong = Buffer.concat([b, Buffer.from('trailing')]);
+  assert.equal(code(() => readZip(wrong)), 'corrupt');
 });
