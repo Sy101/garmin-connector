@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { symlink, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseCsvStrict, parseExportTable, createExportStore, reconcileExports, EXPORT_LIMITS } from '../src/tp-exports.js';
+import * as tpx from '../src/tp-exports.js';
+const readBounded = (...a) => tpx.readBounded(...a); // looked up at call time: a missing export fails its test only
 import { TODAY, NOW, D, W_COLS, w, done, plan, workoutsCsv, metricsCsv, zip, tempDir, put } from './tp-exports-helpers.js';
 
 const store = (dir, opts = {}) => createExportStore({ dir, now: NOW, ...opts });
@@ -834,8 +836,10 @@ test('source ids: a moved workout disputes every date it carries, in either snap
   assert.deepEqual(v.disputes.map((d) => d.dates), []);
   const v3 = reconcileExports('workouts', [{ id: 'b', table: tab(B), copies: 1, mtime: 1 }, { id: 'c', table: tab(C), copies: 1, mtime: 2 }], { today: TODAY, dedicatedFolder: true });
   // (B also spans C's D-3 workout and lacks it: a second, separate presence dispute by the T2 rule)
+  assert.equal(v3.disputes.length, 2);
   const w1 = v3.disputes.find((d) => d.dates.includes(D(-2)));
   assert.deepEqual([w1.kind, w1.dates], ['presence', [D(-2)]]);
+  assert.deepEqual(v3.disputes.find((d) => d !== w1).dates, [D(-3)]);
   // all three: C has no w-1 although it spans D-2, so it is a third version of the moved workout
   const all = reconcileExports('workouts', [{ id: 'a', table: tab(A), copies: 1, mtime: 1 }, { id: 'b', table: tab(B), copies: 1, mtime: 2 }, { id: 'c', table: tab(C), copies: 1, mtime: 3 }], { today: TODAY, dedicatedFolder: true });
   const moved = all.disputes.find((d) => d.dates.includes(D(-4)));
@@ -892,4 +896,44 @@ test('cache: entries are released when the folder disappears', async () => {
     assert.equal((await s.read('workouts')).status, 'unavailable');
     assert.deepEqual([s.stats().files, s.stats().cacheBytes], [0, 0]);
   } finally { await cleanup(); }
+});
+
+// ---------- round 4 ----------
+
+test('csv: whitespace-only lines are blank, not invalid rows', () => {
+  const t = parseCsvStrict('a,b\n1,2\n   \n \t , \n3,4\n');
+  assert.deepEqual(t.rows, [['1', '2'], ['3', '4']]);
+  assert.equal(t.invalidRows, 0);
+});
+
+test('readBounded: a file that grew or shrank after it was listed is reported as changed, never as complete', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const path = await put(dir, 'f.bin', Buffer.alloc(100, 1));
+    assert.equal((await readBounded(path, 100, 1000)).length, 100);
+    assert.equal(await readBounded(path, 150, 1000), 'changed', 'shrank (truncated or replaced) since listing');
+    assert.equal(await readBounded(path, 50, 1000), 'changed', 'grew since listing');
+    assert.equal(await readBounded(path, 100, 99), null, 'over the limit');
+  } finally { await cleanup(); }
+});
+
+test('schema: invalid HeartRateMax, PowerMax or cadence make the table incomplete without invalid_evidence', () => {
+  const cols = [...W_COLS, 'HeartRateMax', 'PowerMax', 'CadenceAverage'];
+  const t = parseExportTable(workoutsCsv([`${done(D(-2), '50')},"x","y","z"`], cols), { today: TODAY });
+  assert.equal(t.issues.invalid_values, 3);
+  assert.equal(t.complete, false);
+  assert.equal(t.rows[0].status, 'completed');
+  assert.equal(t.rows[0].invalid_evidence, undefined);
+});
+
+test('reconcile: dispute and source lists are capped, with full counts', () => {
+  const tab = (rows) => parseExportTable(workoutsCsv(rows), { today: TODAY });
+  const snaps = Array.from({ length: 12 }, (_, k) => ({ id: `s${String(k).padStart(2, '0')}`, table: tab([done(D(-9), '40'), done(D(-5), String(10 + k)), done(D(-1), '40')]), copies: 1, mtime: k }));
+  const v = reconcileExports('workouts', snaps, { today: TODAY, dedicatedFolder: true });
+  const same = v.records.find((r) => r.date === D(-9));
+  assert.equal(same.sources.length, 8);
+  assert.equal(same.source_count, 12);
+  const d = v.disputes[0];
+  assert.equal(d.versions.length, 12);
+  assert.ok(d.versions.every((x) => x.snapshots.length <= 8 && x.snapshot_count === 1));
 });

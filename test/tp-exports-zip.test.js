@@ -2,6 +2,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readZip, ZipError } from '../src/zip-read.js';
+import * as zr from '../src/zip-read.js';
+const crc32 = (b) => zr.crc32(b); // looked up at call time: a missing export fails its test only
+import * as zlib from 'node:zlib';
 import { parseExportTable, reconcileExports } from '../src/tp-exports.js';
 import { TODAY, D, done, plan, workoutsCsv, zip } from './tp-exports-helpers.js';
 
@@ -81,4 +84,11 @@ test('zip: an end-record signature inside the archive comment is not mistaken fo
   // a comment length that does not reach the end of the file is not an end record
   const wrong = Buffer.concat([b, Buffer.from('trailing')]);
   assert.equal(code(() => readZip(wrong)), 'corrupt');
+});
+
+test('zip: the local CRC-32 matches the standard check value and zlib where present', () => {
+  assert.equal(crc32(Buffer.from('123456789')), 0xcbf43926);
+  assert.equal(crc32(Buffer.alloc(0)), 0);
+  const b = Buffer.from(Array.from({ length: 5000 }, (_, i) => (i * 31) & 255));
+  if (zlib.crc32) assert.equal(crc32(b), zlib.crc32(b) >>> 0);
 });
