@@ -4,12 +4,15 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { build } from 'esbuild';
 import { startMcp, killAll } from './mcp-client.js';
 import { fitFile, seconds, zip } from './fit-fixtures.js';
 
 const FILES = {};
-let fake, s;
+let fake, s, env;
 const id = (() => { let n = 1000; return (bytes) => { FILES[++n] = bytes; return String(n); }; })();
 
 before(async () => {
@@ -20,7 +23,8 @@ before(async () => {
     res.end(Buffer.from(FILES[m[1]]));
   }).listen(0, '127.0.0.1');
   await once(fake, 'listening');
-  s = startMcp('server/index.mjs', { GARMIN_PERSONAL_API_KEY: 'k', GARMIN_PERSONAL_API_BASE_URL: `http://127.0.0.1:${fake.address().port}` });
+  env = { GARMIN_PERSONAL_API_KEY: 'k', GARMIN_PERSONAL_API_BASE_URL: `http://127.0.0.1:${fake.address().port}` };
+  s = startMcp('server/index.mjs', env);
 });
 after(() => { killAll(); fake.closeAllConnections(); fake.close(); });
 
@@ -74,12 +78,13 @@ test('1000 points from an hour of full records: one valid response under the cap
   assert.equal(t[0], 0);
   assert.equal(t.at(-1), 3599);
   assert.ok(strictlyIncreasing(t));
-  assert.ok(t.length <= 1000);
-  if (t.length < 1000) {
-    assert.ok(t.length >= 400, `only ${t.length} samples`);
-    assert.equal(meta.completeness, 'partial');
-    assert.ok(meta.warnings.some((w) => /fewer samples|\d+ of 1000/i.test(w)), meta.warnings.join(' | '));
-  }
+  // 1000 such samples are ~105k characters, so the cap must cut, and say so
+  assert.ok(t.length < 1000);
+  assert.equal(meta.completeness, 'partial');
+  assert.ok(meta.warnings.some((w) => /\d+ of 1000/i.test(w)), meta.warnings.join(' | '));
+  // as many as fit: with up to 4,000 characters kept for `today` and meta, one more sample would not fit
+  const perSample = JSON.stringify(data.samples).length / t.length;
+  assert.ok(80_000 - text.length < 4_000 + perSample, `${t.length} samples, ${text.length} chars, ${perSample.toFixed(0)} per sample`);
   // evenly spread over elapsed time: no step more than twice the ideal
   const ideal = 3599 / (t.length - 1);
   assert.ok(t.every((x, i) => i === 0 || x - t[i - 1] <= 2 * ideal + 1));
@@ -87,15 +92,31 @@ test('1000 points from an hour of full records: one valid response under the cap
 
 test('irregular recording with a pause: sampled by elapsed time, the gap is reported', async () => {
   const records = [...seconds(60), ...seconds(60).map(({ t }) => ({ t: 300 + t }))]; // 0..59, then 300..359
-  const { data } = await samples(fitFile({ records }), 10);
+  const { data, meta } = await samples(fitFile({ records }), 10);
   const t = ts(data);
   assert.equal(t[0], 0);
   assert.equal(t.at(-1), 359);
+  assert.ok(t.length < 10); // several targets fall in the pause
+  assert.equal(meta.completeness, 'complete'); // nothing was cut for size
+  assert.ok(!(meta.warnings ?? []).some((w) => /fits/.test(w)), String(meta.warnings));
   assert.ok(strictlyIncreasing(t));
   assert.equal(data.duration_s, 359);
   assert.deepEqual(data.gaps, [{ from_s: 59, to_s: 300 }]);
   // targets every ~40 s land on the nearest recorded second, never inside the pause
   assert.ok(t.every((x) => x <= 59 || x >= 300));
+});
+
+test('an hour with a 60 s stop at 1000 points: fewer distinct samples is noted, not called partial', async () => {
+  const records = seconds(3660).filter(({ t }) => t < 1800 || t >= 1860).map(({ t }) => ({ t, heartRate: 130 }));
+  const { r, text, data, meta } = await samples(fitFile({ records }), 1000);
+  assert.ok(!r.isError, text);
+  const t = ts(data);
+  assert.ok(t.length < 1000 && t.length > 900, `${t.length}`);
+  assert.equal(t.at(-1), 3659);
+  assert.deepEqual(data.gaps, [{ from_s: 1799, to_s: 1860 }]);
+  assert.equal(meta.completeness, 'complete');
+  assert.ok(!meta.warnings.some((w) => /fits/.test(w)), meta.warnings.join(' | '));
+  assert.ok(meta.warnings.some((w) => new RegExp(`${t.length} distinct samples`).test(w) && /pause|gap/.test(w)), meta.warnings.join(' | '));
 });
 
 test('records without a timestamp or with a repeated one are skipped and counted', async () => {
@@ -224,4 +245,31 @@ test('the FIT SDK is imported only by src/fit.js, so a build can leave it out', 
   const server = readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
   assert.doesNotMatch(server, /@garmin\/fitsdk|from 'fflate'/);
   assert.match(readFileSync(new URL('../src/fit.js', import.meta.url), 'utf8'), /@garmin\/fitsdk/);
+});
+
+test('a build without fit.js says so; any other load failure gives the generic error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'garmin-nofit-'));
+  try {
+    await build({
+      entryPoints: ['src/server.js'], bundle: true, platform: 'node', format: 'esm', target: 'node20', external: ['./fit.js'],
+      outfile: join(dir, 'index.mjs'), logLevel: 'silent',
+      banner: { js: "import{createRequire as __cjsRequire}from'module';const require=__cjsRequire(import.meta.url);" },
+    });
+    const call = async () => {
+      const m = startMcp(join(dir, 'index.mjs'), env);
+      try { return await m.call('get_activity_samples', { activity_id: id(fitFile({ records: seconds(3) })) }); } finally { m.stop(); }
+    };
+    const missing = await call();
+    assert.ok(missing.isError);
+    assert.match(missing.content[0].text, /cannot read activity files/);
+    for (const broken of ["throw new Error('boom at /private/path');", "import 'no-such-package-for-fit-test';\nexport const x = 1;"]) {
+      writeFileSync(join(dir, 'fit.js'), broken);
+      const r = await call();
+      assert.ok(r.isError, broken);
+      assert.match(r.content[0].text, /Unexpected error/, broken);
+      assert.doesNotMatch(r.content[0].text, /cannot read activity files|boom|private|no-such/, broken);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });

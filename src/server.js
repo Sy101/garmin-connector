@@ -194,7 +194,9 @@ server.registerTool(
 
 // FIT reading lives in its own module (the only user of the FIT SDK), loaded on first use so a build can omit it.
 const loadFit = () =>
-  import('./fit.js').catch(() => {
+  import('./fit.js').catch((err) => {
+    // Only fit.js itself being absent means a build without FIT support; anything else is a real defect.
+    if (err?.code !== 'ERR_MODULE_NOT_FOUND' || !/^Cannot find module '[^']*[\\/]fit\.js'/.test(err.message)) throw err;
     throw new GarminError('This version of the extension cannot read activity files. Use get_activity for the summary and splits.');
   });
 

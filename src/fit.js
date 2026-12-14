@@ -10,7 +10,7 @@ export class FitError extends Error {}
 
 const MAX_FIT_BYTES = 32 * 1024 * 1024; // a day-long 1 s recording is a few MB
 const MAX_ZIP_ENTRIES = 50; // Garmin's download holds one file
-const DATA_BUDGET = 75_000; // characters of data, leaving room for `today` and meta under the 80,000 cap
+const DATA_BUDGET = 76_000; // characters of data, leaving up to 4,000 for `today` and meta under the 80,000 cap
 const MAX_GAPS = 50;
 const UNREADABLE = 'Garmin sent an activity file that could not be read.';
 const TOO_LARGE = 'The activity file is too large to read here.';
@@ -21,6 +21,7 @@ const ms = (r) => (r.timestamp instanceof Date ? r.timestamp.getTime() : NaN);
 
 // Returns { data, meta } for shared.js result().
 export function activitySamples(bytes, points) {
+  if (!Number.isInteger(points) || points < 2) throw new RangeError('points must be a whole number of at least 2');
   const decoder = new Decoder(Stream.fromByteArray(fitBytes(bytes)));
   if (!decoder.isFIT()) throw new FitError(UNREADABLE);
   const { messages, errors } = decoder.read();
@@ -71,20 +72,27 @@ export function activitySamples(bytes, points) {
     duration_s: rows.at(-1)?.t_s ?? 0, gaps: gaps.slice(0, MAX_GAPS), ...(gaps.length > MAX_GAPS && { gaps_total: gaps.length }),
     field_counts, samples: pick(rows, n),
   });
-  let n = points;
-  let data = build(n);
-  for (let len; (len = JSON.stringify(data).length) > DATA_BUDGET && n > 2; data = build(n)) {
-    n = Math.max(2, Math.min(n - 1, Math.floor(n * (DATA_BUDGET / len) * 0.97)));
+  // Most points (2..requested) whose answer fits the budget, by binary search; at 2 it is sent regardless.
+  let lo = 2, hi = points;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (JSON.stringify(build(mid)).length <= DATA_BUDGET) lo = mid;
+    else hi = mid - 1;
   }
-  if (data.samples.length < Math.min(points, rows.length)) {
+  const data = build(lo);
+  const uncut = pick(rows, points).length; // what sampling yields before the size cap
+  const sizeCut = data.samples.length < uncut;
+  if (sizeCut) {
     warnings.push(`Returned ${data.samples.length} of ${points} requested samples so the answer fits; they still span start to finish.`);
+  } else if (uncut < Math.min(points, rows.length)) {
+    warnings.push(`Only ${uncut} distinct samples: pauses or gaps in recording leave fewer records near the evenly spaced times.`);
   }
   if (!rows.length) warnings.push('The file has no timed samples.');
 
   const cyclingOnly = sessions.length > 0 && sessions.every((s) => s.sport === 'cycling');
   return { data, meta: {
     source: 'garmin_fit',
-    completeness: errors.length || warnings.some((w) => /^(Showing|Returned)/.test(w)) ? 'partial' : rows.length ? 'complete' : 'empty',
+    completeness: errors.length || sizeCut || laps.length < allLaps.length ? 'partial' : rows.length ? 'complete' : 'empty',
     units: {
       t_s: 's since the first timed record', elapsed_s: 's, clock time including pauses', timer_s: 's while the timer ran, excluding pauses',
       hr: 'bpm', speed_mps: 'm/s', power: 'W', altitude_m: 'm', distance_m: 'm',
