@@ -96,7 +96,7 @@ test('schema: metrics accept reordered and additional columns, convert offsets, 
   assert.equal(t.rows.find((r) => r.type === 'Weight').number, 0);
   assert.equal(t.rows.find((r) => r.type === 'Body Battery').number, null);
   // a timestamp with an explicit offset is an instant: its day follows the local clock
-  const inst = parseExportTable(metricsCsv([['HRV', '50', '2026-12-10T23:30:00Z']]), { today: TODAY }).rows[0];
+  const inst = parseExportTable(metricsCsv([['2026-12-10T23:30:00Z', 'HRV', '50']]), { today: TODAY }).rows[0];
   const local = new Date('2026-12-10T23:30:00Z');
   assert.equal(inst.date, `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, '0')}-${String(local.getDate()).padStart(2, '0')}`);
 });
@@ -150,7 +150,7 @@ test('discovery: missing folder, empty folder and a wrong export are distinguish
   try {
     assert.deepEqual([(await store(join(dir, 'nope')).read('workouts')).status, (await store(join(dir, 'nope')).read('workouts')).reason], ['unavailable', 'folder_missing']);
     assert.equal((await store(dir).read('workouts')).status, 'none');
-    await put(dir, 'WorkoutExport-x.zip', zip({ 'metrics.csv': metricsCsv([['HRV', '50', D(-1)]]) }));
+    await put(dir, 'WorkoutExport-x.zip', zip({ 'metrics.csv': metricsCsv([[D(-1), 'HRV', '50']]) }));
     const v = await store(dir).read('workouts');
     assert.equal(v.records.length, 0);
     assert.equal(v.skipped.wrong_kind, 1);
@@ -372,8 +372,8 @@ test('coverage: the audit reference days split across two exports are not one co
 test('metrics: sparse types are covered independently and a changed value is disputed', async () => {
   const { dir, cleanup } = await tempDir();
   try {
-    await put(dir, 'MetricsExport-a.zip', zip({ 'metrics.csv': metricsCsv([['HRV', '60', `${D(-10)} 00:00:00`], ['HRV', '61', `${D(-9)} 00:00:00`], ['HRV', '62', `${D(-8)} 00:00:00`]]) }), 3);
-    await put(dir, 'MetricsExport-b.zip', zip({ 'metrics.csv': metricsCsv([['Weight', '70', `${D(-12)} 00:00:00`], ['Weight', '71', `${D(-2)} 00:00:00`], ['HRV', '60', `${D(-10)} 00:00:00`], ['HRV', '65', `${D(-9)} 00:00:00`]]) }), 0);
+    await put(dir, 'MetricsExport-a.zip', zip({ 'metrics.csv': metricsCsv([[`${D(-10)} 00:00:00`, 'HRV', '60'], [`${D(-9)} 00:00:00`, 'HRV', '61'], [`${D(-8)} 00:00:00`, 'HRV', '62']]) }), 3);
+    await put(dir, 'MetricsExport-b.zip', zip({ 'metrics.csv': metricsCsv([[`${D(-12)} 00:00:00`, 'Weight', '70'], [`${D(-2)} 00:00:00`, 'Weight', '71'], [`${D(-10)} 00:00:00`, 'HRV', '60'], [`${D(-9)} 00:00:00`, 'HRV', '65']]) }), 0);
     const v = await store(dir).read('metrics');
     assert.deepEqual(v.coverage.types.HRV, { first: D(-10), last: D(-8), count: 3 });
     assert.deepEqual(v.coverage.types.Weight, { first: D(-12), last: D(-2), count: 2 });
