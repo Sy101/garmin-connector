@@ -1,0 +1,303 @@
+// Unit tests for the TrainingPeaks calendar (iCal) module: parsing, time zones, revisions, link validation, window metadata.
+// Synthetic feeds only. Expected instants are worked out by hand from the published zone rules, not from the code under test.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { parseIcs, validateCalendarLink, selectPlanned, FEED_WINDOW, calendarLinkState, probeCalendar } from '../src/tp-calendar.js';
+
+const cal = (...lines) => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//test//EN', ...lines, 'END:VCALENDAR'].join('\r\n');
+const ev = (uid, ...lines) => ['BEGIN:VEVENT', `UID:${uid}`, 'DTSTAMP:20261201T000000Z', ...lines, 'END:VEVENT'];
+const one = (text, zone = 'UTC') => {
+  const p = parseIcs(text, { zone });
+  assert.equal(p.events.length, 1, JSON.stringify(p));
+  return p.events[0];
+};
+const pick = (e) => ({ date: e.date, time: e.time, timing: e.timing });
+
+// --- time zones ---
+
+test('UTC instants are shown in the local zone', () => {
+  assert.deepEqual(pick(one(cal(...ev('a', 'DTSTART:20261213T043000Z', 'SUMMARY:x')), 'Europe/Zurich')), { date: '2026-12-13', time: '05:30', timing: 'utc' });
+  assert.deepEqual(pick(one(cal(...ev('a', 'DTSTART:20261213T043000Z')), 'America/Los_Angeles')), { date: '2026-12-12', time: '20:30', timing: 'utc' });
+});
+
+test('a named zone (audit T5: 23:30 New York on the 12th is 05:30 on the 13th in Zurich)', () => {
+  assert.deepEqual(pick(one(cal(...ev('a', 'DTSTART;TZID=America/New_York:20261212T233000')), 'Europe/Zurich')), { date: '2026-12-13', time: '05:30', timing: 'zoned' });
+  // quoted TZID, lower-case parameter name, summer time (EDT, UTC-4)
+  assert.deepEqual(pick(one(cal(...ev('a', 'DTSTART;tzid="America/New_York":20260701T200000')), 'Asia/Tokyo')), { date: '2026-07-02', time: '09:00', timing: 'zoned' });
+});
+
+test('floating times are wall-clock times, the same in every zone', () => {
+  for (const zone of ['UTC', 'Pacific/Auckland', 'America/Los_Angeles']) {
+    assert.deepEqual(pick(one(cal(...ev('a', 'DTSTART:20261212T233000')), zone)), { date: '2026-12-12', time: '23:30', timing: 'floating' });
+  }
+});
+
+test('an unknown zone keeps the time as written and is flagged', () => {
+  const p = parseIcs(cal(...ev('a', 'DTSTART;TZID="(UTC+01:00) Amsterdam, Berlin":20261212T233000')), { zone: 'Asia/Tokyo' });
+  assert.deepEqual(pick(p.events[0]), { date: '2026-12-12', time: '23:30', timing: 'unknown_zone' });
+  assert.equal(p.stats.unknown_zone, 1);
+  assert.match(p.warnings.join(' '), /time zone/i);
+});
+
+test('a fixed-offset VTIMEZONE in the feed is honoured; one with changing offsets and no known name is not guessed', () => {
+  const fixed = cal('BEGIN:VTIMEZONE', 'TZID:Coach Time', 'BEGIN:STANDARD', 'DTSTART:19700101T000000', 'TZOFFSETFROM:+0530', 'TZOFFSETTO:+0530', 'END:STANDARD', 'END:VTIMEZONE',
+    ...ev('a', 'DTSTART;TZID=Coach Time:20261213T080000'));
+  assert.deepEqual(pick(one(fixed, 'UTC')), { date: '2026-12-13', time: '02:30', timing: 'zoned' });
+  const dst = cal('BEGIN:VTIMEZONE', 'TZID:Coach DST', 'BEGIN:STANDARD', 'DTSTART:19701025T030000', 'TZOFFSETFROM:+0200', 'TZOFFSETTO:+0100', 'END:STANDARD',
+    'BEGIN:DAYLIGHT', 'DTSTART:19700329T020000', 'TZOFFSETFROM:+0100', 'TZOFFSETTO:+0200', 'END:DAYLIGHT', 'END:VTIMEZONE',
+    ...ev('a', 'DTSTART;TZID=Coach DST:20261213T080000'));
+  assert.deepEqual(pick(one(dst, 'UTC')), { date: '2026-12-13', time: '08:00', timing: 'unknown_zone' });
+});
+
+test('DST: a repeated wall time uses the first occurrence; a skipped one moves forward (RFC 5545 3.3.5)', () => {
+  // 1 Nov 2026 01:30 happens twice in New York: first at EDT (UTC-4) = 05:30Z.
+  const amb = one(cal(...ev('a', 'DTSTART;TZID=America/New_York:20261101T013000')), 'UTC');
+  assert.deepEqual(pick(amb), { date: '2026-11-01', time: '05:30', timing: 'zoned' });
+  assert.equal(amb.time_note, 'ambiguous');
+  // 25 Oct 2026 02:30 happens twice in Zurich: first at CEST (UTC+2) = 00:30Z.
+  assert.equal(one(cal(...ev('a', 'DTSTART;TZID=Europe/Zurich:20261025T023000')), 'UTC').time, '00:30');
+  // 8 Mar 2026 02:30 does not exist in New York; RFC 5545 uses the offset before the gap (UTC-5) = 07:30Z = 03:30 EDT.
+  const gap = one(cal(...ev('a', 'DTSTART;TZID=America/New_York:20260308T023000')), 'America/New_York');
+  assert.deepEqual(pick(gap), { date: '2026-03-08', time: '03:30', timing: 'zoned' });
+  assert.equal(gap.time_note, 'nonexistent');
+  // An ordinary time has no note.
+  assert.equal(one(cal(...ev('a', 'DTSTART;TZID=America/New_York:20261101T033000')), 'UTC').time_note, undefined);
+});
+
+test('all-day events keep their date in every zone; multi-day ones report an inclusive end', () => {
+  for (const zone of ['Pacific/Kiritimati', 'Pacific/Pago_Pago']) {
+    const e = one(cal(...ev('a', 'DTSTART;VALUE=DATE:20261215', 'DTEND;VALUE=DATE:20261216')), zone);
+    assert.deepEqual([e.date, e.time, e.timing, e.end_date], ['2026-12-15', undefined, 'all_day', undefined]);
+  }
+  assert.equal(one(cal(...ev('a', 'DTSTART:20261215'))).timing, 'all_day'); // bare 8-digit value
+  assert.equal(one(cal(...ev('a', 'DTSTART;VALUE=DATE:20261215', 'DTEND;VALUE=DATE:20261218'))).end_date, '2026-12-17');
+  assert.equal(one(cal(...ev('a', 'DTSTART;VALUE=DATE:20261215', 'DURATION:P2D'))).end_date, '2026-12-16');
+});
+
+// --- duration ---
+
+test('duration comes from DTEND or DURATION only when reliable', () => {
+  const dur = (...l) => one(cal(...ev('a', ...l))).duration_minutes;
+  assert.equal(dur('DTSTART:20261213T060000Z', 'DTEND:20261213T073000Z'), 90);
+  assert.equal(dur('DTSTART:20261213T060000Z', 'DURATION:PT45M'), 45);
+  assert.equal(dur('DTSTART:20261213T060000Z', 'DURATION:P1DT1H'), 1500);
+  assert.equal(dur('DTSTART:20261213T060000Z', 'DURATION:P1W'), 10080);
+  assert.equal(dur('DTSTART:20261213T060000', 'DTEND:20261213T070500'), 65); // both floating
+  assert.equal(dur('DTSTART;TZID=America/New_York:20261213T060000', 'DTEND:20261213T120000Z'), 60); // 11:00Z to 12:00Z
+  assert.equal(dur('DTSTART:20261213T060000Z', 'DTEND:20261213T050000Z'), undefined); // ends before it starts
+  assert.equal(dur('DTSTART:20261213T060000Z', 'DURATION:-PT5M'), undefined);
+  assert.equal(dur('DTSTART:20261213T060000Z', 'DURATION:bogus'), undefined);
+  assert.equal(dur('DTSTART;TZID=Nowhere/Land:20261213T060000', 'DTEND:20261213T070000Z'), undefined); // unknown start zone
+  assert.equal(dur('DTSTART:20261213T060000Z'), undefined);
+});
+
+// --- cancellations, revisions, recurrence ---
+
+test('cancelled events are dropped and counted', () => {
+  const p = parseIcs(cal(...ev('a', 'DTSTART:20261213', 'SUMMARY:keep'), ...ev('b', 'DTSTART:20261214', 'STATUS:CANCELLED', 'SUMMARY:gone')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['keep']);
+  assert.equal(p.stats.cancelled, 1);
+});
+
+test('revisions of one UID: highest SEQUENCE wins, then newest DTSTAMP; a cancelled revision removes it', () => {
+  const v = (seq, stamp, title, extra = []) => ['BEGIN:VEVENT', 'UID:w1', `SEQUENCE:${seq}`, `DTSTAMP:${stamp}`, 'DTSTART:20261213', `SUMMARY:${title}`, ...extra, 'END:VEVENT'];
+  let p = parseIcs(cal(...v(2, '20261201T000000Z', 'second'), ...v(1, '20261205T000000Z', 'first')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['second']);
+  assert.equal(p.stats.revisions, 1);
+  p = parseIcs(cal(...v(0, '20261205T000000Z', 'newer'), ...v(0, '20261201T000000Z', 'older')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['newer']);
+  p = parseIcs(cal(...v(0, '20261201T000000Z', 'plan'), ...v(1, '20261202T000000Z', 'plan', ['STATUS:CANCELLED'])), { zone: 'UTC' });
+  assert.deepEqual(p.events, []);
+  assert.equal(p.stats.cancelled, 1);
+  // Same day, different UIDs: both kept (doubles are real).
+  p = parseIcs(cal(...ev('am', 'DTSTART:20261213T060000Z', 'SUMMARY:AM'), ...ev('pm', 'DTSTART:20261213T170000Z', 'SUMMARY:PM')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['AM', 'PM']);
+});
+
+test('recurrence is not expanded but labelled; overrides and EXDATE replace the first occurrence', () => {
+  let p = parseIcs(cal(...ev('r', 'DTSTART:20261214T060000Z', 'RRULE:FREQ=WEEKLY;COUNT=4', 'SUMMARY:Weekly')), { zone: 'UTC' });
+  assert.equal(p.events.length, 1);
+  assert.equal(p.events[0].recurrence, 'not_expanded');
+  assert.equal(p.stats.recurrence_not_expanded, 1);
+  assert.match(p.warnings.join(' '), /repeat/i);
+  p = parseIcs(cal(...ev('r', 'DTSTART:20261214T060000Z', 'RRULE:FREQ=WEEKLY;COUNT=4', 'SUMMARY:Weekly'),
+    ...ev('r', 'RECURRENCE-ID:20261214T060000Z', 'DTSTART:20261215T070000Z', 'SUMMARY:Moved')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => [e.date, e.title]), [['2026-12-15', 'Moved']]);
+  p = parseIcs(cal(...ev('r', 'DTSTART:20261214T060000Z', 'RRULE:FREQ=WEEKLY;COUNT=4', 'EXDATE:20261214T060000Z', 'SUMMARY:Weekly')), { zone: 'UTC' });
+  assert.deepEqual(p.events, []);
+});
+
+// --- lexical: folding, escapes, quoting, alarms, minimisation ---
+
+test('folding, escapes, quoted parameters, case and LF-only files', () => {
+  const text = ['begin:vcalendar', 'BEGIN:VEVENT', 'UID:x', 'DTSTART;X-NOTE="a:b;c":20261213', 'summary:Bike\\: 3x15\\, hard\\; then \\\\ easy',
+    'DESCRIPTION:Line one\\nLine', '\ttwo and', '  three', 'END:VEVENT', 'end:vcalendar'].join('\n');
+  const e = one(text);
+  assert.equal(e.date, '2026-12-13');
+  assert.equal(e.title, 'Bike\\: 3x15, hard; then \\ easy'); // "\:" is not an RFC 5545 escape and stays as written
+  assert.equal(e.description, 'Line one\nLinetwo and three');
+});
+
+test('alarms, attendees, organisers, locations and URLs are not returned', () => {
+  const e = one(cal(...ev('a', 'DTSTART:20261213', 'SUMMARY:Run', 'DESCRIPTION:Easy', 'LOCATION:Home address 1', 'URL:https://example.invalid/private',
+    'ORGANIZER:mailto:coach@example.invalid', 'ATTENDEE:mailto:me@example.invalid', 'X-SECRET:marker-xyz',
+    'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:ALARM-TEXT', 'TRIGGER:-PT15M', 'END:VALARM')));
+  assert.equal(e.description, 'Easy');
+  const json = JSON.stringify(e);
+  for (const s of ['Home address', 'private', 'coach@', 'me@', 'marker-xyz', 'ALARM-TEXT']) assert.ok(!json.includes(s), s);
+});
+
+// --- malformed input ---
+
+test('malformed events are skipped and counted, never thrown', () => {
+  const p = parseIcs(cal(...ev('ok', 'DTSTART:20261213', 'SUMMARY:good'), ...ev('bad1', 'DTSTART:20261340'), ...ev('bad2', 'DTSTART:20261213T256000Z'),
+    ...ev('bad3', 'SUMMARY:no start'), 'garbage line without colon', ...ev('bad4', 'DTSTART;TZID=America/New_York:2026-12-13')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['good']);
+  assert.equal(p.stats.skipped, 4);
+  assert.match(p.warnings.join(' '), /could not be read/i);
+});
+
+test('a truncated feed is flagged as incomplete', () => {
+  const text = ['BEGIN:VCALENDAR', ...ev('a', 'DTSTART:20261213', 'SUMMARY:ok'), 'BEGIN:VEVENT', 'UID:b', 'DTSTART:20261214', 'SUMMARY:cut'].join('\r\n');
+  const p = parseIcs(text, { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['ok']);
+  assert.equal(p.complete, false);
+  assert.match(p.warnings.join(' '), /incomplete/i);
+  assert.equal(parseIcs(cal(...ev('a', 'DTSTART:20261213')), { zone: 'UTC' }).complete, true);
+});
+
+test('arbitrary text does not throw', () => {
+  for (const t of ['', 'BEGIN:VCALENDAR', 'END:VEVENT\nEND:VCALENDAR', '\u0000\u0001:;"', 'BEGIN:VEVENT\nBEGIN:VEVENT\nDTSTART:20261213\nEND:VEVENT']) {
+    assert.doesNotThrow(() => parseIcs(t, { zone: 'UTC' }));
+  }
+});
+
+test('events sort by local date and time, all-day first, stably', () => {
+  const p = parseIcs(cal(...ev('c', 'DTSTART:20261214T090000Z', 'SUMMARY:C'), ...ev('b', 'DTSTART:20261214T060000Z', 'SUMMARY:B'), ...ev('a', 'DTSTART;VALUE=DATE:20261214', 'SUMMARY:A'),
+    ...ev('z', 'DTSTART:20261213T230000Z', 'SUMMARY:Z')), { zone: 'Europe/Zurich' });
+  assert.deepEqual(p.events.map((e) => e.title), ['A', 'Z', 'B', 'C']); // Z is 00:00 on the 14th in Zurich
+});
+
+// --- link validation (documented form: a webcal:// .ics link from Settings > Account > Calendar) ---
+
+const SECRET = 'S3cr3tK3y';
+test('valid calendar links become https', () => {
+  for (const [raw, url] of [
+    [`webcal://www.trainingpeaks.com/ical/${SECRET}.ics`, `https://www.trainingpeaks.com/ical/${SECRET}.ics`],
+    [`  WEBCAL://www.trainingpeaks.com/ical/${SECRET}.ics\n`, `https://www.trainingpeaks.com/ical/${SECRET}.ics`],
+    [`webcals://www.trainingpeaks.com/ical/${SECRET}.ics`, `https://www.trainingpeaks.com/ical/${SECRET}.ics`],
+    [`https://www.trainingpeaks.com/ical/${SECRET}.ics`, `https://www.trainingpeaks.com/ical/${SECRET}.ics`],
+  ]) {
+    const v = validateCalendarLink(raw);
+    assert.equal(v.ok, true, raw);
+    assert.equal(v.url, url);
+  }
+});
+
+test('bad links are rejected locally with a reason that never repeats the link', () => {
+  const cases = {
+    '': 'unset', '   ': 'unset', '${user_config.tp_calendar_link}': 'unset',
+    'my calendar': 'not_a_link', [`http://www.trainingpeaks.com/ical/${SECRET}.ics`]: 'scheme', [`ftp://x/${SECRET}`]: 'scheme', [`javascript:${SECRET}`]: 'scheme',
+    [`webcal://www.trainingpeaks.com/ical/${SECRET}.ics webcal://www.trainingpeaks.com/ical/other.ics`]: 'not_a_link',
+    [`webcal://www.trainingpeaks.com/ical/${SECRET}\n.ics`]: 'not_a_link',
+    [`https://user:${SECRET}@www.trainingpeaks.com/ical/a.ics`]: 'credentials',
+    [`https://www.trainingpeaks.com/ical/${'a'.repeat(3000)}`]: 'too_long',
+    [`http://127.0.0.1:8080/${SECRET}`]: 'loopback', [`https://localhost/${SECRET}`]: 'loopback', [`https://[::1]/${SECRET}`]: 'loopback', [`https://127.1.2.3/${SECRET}`]: 'loopback',
+  };
+  for (const [raw, problem] of Object.entries(cases)) {
+    const v = validateCalendarLink(raw);
+    assert.equal(v.ok, false, raw);
+    assert.equal(v.problem, problem, raw);
+    assert.equal(v.url, undefined);
+    assert.ok(!v.message.includes(SECRET), v.message);
+  }
+});
+
+test('loopback HTTP only with the synthetic-test opt-in, and only for loopback hosts', () => {
+  assert.equal(validateCalendarLink('http://127.0.0.1:8080/feed', { allowLoopback: true }).url, 'http://127.0.0.1:8080/feed');
+  assert.equal(validateCalendarLink('http://localhost:8080/feed', { allowLoopback: true }).ok, true);
+  assert.equal(validateCalendarLink('http://www.trainingpeaks.com/ical/a.ics', { allowLoopback: true }).problem, 'scheme');
+});
+
+// --- requested range vs the feed window ---
+
+const TODAY = '2026-12-14';
+const parsed = (...events) => parseIcs(cal(...events.flat()), { zone: 'UTC' });
+
+test('feed window, retrieval time and delay are reported even when the calendar is empty', () => {
+  const { list, meta } = selectPlanned(parsed(), { start: TODAY, end: '2026-12-20', today: TODAY, retrievedAt: '2026-12-14T08:00:00.000Z' });
+  assert.deepEqual(list, []);
+  assert.equal(meta.completeness, 'empty');
+  assert.equal(meta.source, 'trainingpeaks_calendar');
+  assert.deepEqual(meta.requested, { start: TODAY, end: '2026-12-20' });
+  assert.deepEqual(meta.feed_window, { start: '2026-12-09', end: '2026-12-28' });
+  assert.equal(meta.retrieved_at, '2026-12-14T08:00:00.000Z');
+  assert.match(meta.feed_delay, /24 hours/);
+  assert.deepEqual(FEED_WINDOW, { days_back: 5, days_ahead: 14 });
+});
+
+test('dates outside the feed window are unavailable, not empty', () => {
+  let r = selectPlanned(parsed(), { start: '2026-12-20', end: '2027-01-05', today: TODAY });
+  assert.equal(r.meta.completeness, 'partial');
+  assert.deepEqual(r.meta.observed, { start: '2026-12-20', end: '2026-12-28' });
+  assert.deepEqual(r.meta.missing_windows, [{ start: '2026-12-29', end: '2027-01-05', reason: 'outside_feed_window' }]);
+  r = selectPlanned(parsed(), { start: '2026-11-01', end: '2026-11-30', today: TODAY });
+  assert.equal(r.meta.completeness, 'unavailable');
+  assert.equal(r.meta.observed, undefined);
+  assert.deepEqual(r.meta.missing_windows, [{ start: '2026-11-01', end: '2026-11-30', reason: 'outside_feed_window' }]);
+  r = selectPlanned(parsed(ev('a', 'DTSTART:20261215', 'SUMMARY:x')), { start: '2026-12-01', end: '2026-12-31', today: TODAY });
+  assert.equal(r.meta.completeness, 'partial');
+  assert.equal(r.meta.missing_windows.length, 2);
+  r = selectPlanned(parsed(ev('a', 'DTSTART:20261215', 'SUMMARY:x')), { start: TODAY, end: '2026-12-20', today: TODAY });
+  assert.equal(r.meta.completeness, 'complete');
+});
+
+test('filtering uses local dates and keeps multi-day events that overlap the range; offset pages whole events', () => {
+  const p = parsed(ev('a', 'DTSTART;VALUE=DATE:20261212', 'DTEND;VALUE=DATE:20261216', 'SUMMARY:camp'), ev('b', 'DTSTART:20261216T060000Z', 'SUMMARY:b'),
+    ev('c', 'DTSTART:20261217T060000Z', 'SUMMARY:c'), ev('d', 'DTSTART:20261218T060000Z', 'SUMMARY:d'));
+  assert.deepEqual(selectPlanned(p, { start: TODAY, end: '2026-12-17', today: TODAY }).list.map((e) => e.title), ['camp', 'b', 'c']);
+  assert.deepEqual(selectPlanned(p, { start: TODAY, end: '2026-12-17', today: TODAY, offset: 1 }).list.map((e) => e.title), ['b', 'c']);
+  const r = selectPlanned(parsed(ev('x', 'DTSTART:20261215', 'STATUS:CANCELLED'), ev('y', 'DTSTART:20261216', 'RRULE:FREQ=DAILY')), { start: TODAY, end: '2026-12-20', today: TODAY });
+  assert.equal(r.meta.cancelled, 1);
+  assert.equal(r.meta.recurrence_not_expanded, 1);
+  assert.ok(r.meta.warnings.length);
+});
+
+// --- status helpers (for a tp_status tool): local check by default, one explicit minimal probe ---
+
+test('calendarLinkState is local and never returns the link', () => {
+  assert.deepEqual(calendarLinkState(''), { state: 'unset', message: validateCalendarLink('').message });
+  const bad = calendarLinkState(`http://www.trainingpeaks.com/ical/${SECRET}.ics`);
+  assert.deepEqual([bad.state, bad.problem], ['invalid', 'scheme']);
+  const good = calendarLinkState(`webcal://www.trainingpeaks.com/ical/${SECRET}.ics`);
+  assert.deepEqual(good, { state: 'configured' });
+});
+
+test('probeCalendar fetches once and reports only counts and the window, never content or the link', async () => {
+  let hits = 0;
+  const srv = createServer((req, res) => {
+    hits++;
+    if (req.url === `/${SECRET}/ok`) res.end(cal(...ev('a', 'DTSTART:20261215', 'SUMMARY:PrivateTitle', 'DESCRIPTION:PrivateText')));
+    else res.writeHead(400).end('Invalid key');
+  }).listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  const url = `http://127.0.0.1:${srv.address().port}/${SECRET}`;
+  try {
+    const ok = await probeCalendar(`${url}/ok`, { allowLoopback: true });
+    assert.equal(ok.state, 'ok');
+    assert.equal(ok.events, 1);
+    assert.equal(ok.complete, true);
+    assert.ok(Date.parse(ok.retrieved_at));
+    const bad = await probeCalendar(`${url}/reset`, { allowLoopback: true });
+    assert.deepEqual([bad.state, bad.reason], ['failed', 'rejected']);
+    const off = await probeCalendar(`${url}/ok`); // no opt-in: refused locally
+    assert.deepEqual([off.state, off.problem], ['invalid', 'loopback']);
+    assert.equal(hits, 2);
+    for (const r of [ok, bad, off]) for (const s of [SECRET, 'PrivateTitle', 'PrivateText', '127.0.0.1']) assert.ok(!JSON.stringify(r).includes(s), s);
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+  }
+});
