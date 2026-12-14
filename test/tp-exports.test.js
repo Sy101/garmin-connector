@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { symlink, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseCsvStrict, parseExportTable, createExportStore, EXPORT_LIMITS } from '../src/tp-exports.js';
+import { parseCsvStrict, parseExportTable, createExportStore, reconcileExports, EXPORT_LIMITS } from '../src/tp-exports.js';
 import { TODAY, NOW, D, W_COLS, w, done, plan, workoutsCsv, metricsCsv, zip, tempDir, put } from './tp-exports-helpers.js';
 
 const store = (dir, opts = {}) => createExportStore({ dir, now: NOW, ...opts });
@@ -714,5 +714,180 @@ test('concurrency: simultaneous reads agree and leave the cache accounting consi
     assert.deepEqual(views[3].records, (await b.read('workouts')).records);
     assert.equal(a.stats().cacheBytes, b.stats().cacheBytes);
     assert.equal(a.stats().files, b.stats().files);
+  } finally { await cleanup(); }
+});
+
+// ---------- round 3 ----------
+
+// Rule (items 2 and A): a value present but invalid in a completion-evidence field (duration, distance, heart
+// rate, power, energy) or in TSS makes the file incomplete: the read is 'partial', the day is listed in
+// coverage.invalid_days, and a confirmation is refused ('incomplete_file'). Without other valid evidence the
+// row is 'unknown', never 'planned'.
+test('evidence: an invalid duration, distance, heart rate, power or energy never makes a row planned', () => {
+  const t = parseExportTable(workoutsCsv([
+    w({ date: D(-2), planned: '1.5', hours: 'abc' }), // planned-looking, one bad evidence field
+    w({ date: D(-3), planned: '1.5', hours: '1:30' }),
+    w({ date: D(-4), planned: '1', hours: 'x', dist: 'y', hr: '-1' }), // several bad fields
+    w({ date: D(-5), tss: '50', hours: 'abc' }), // TSS-only plus a bad duration
+    w({ date: D(-6), hours: '1', dist: 'bad' }), // valid duration, bad distance: still done
+    plan(D(-7)),
+  ]), { today: TODAY });
+  const by = Object.fromEntries(t.rows.map((r) => [r.date, r]));
+  for (const d of [D(-2), D(-3), D(-4), D(-5)]) {
+    assert.equal(by[d].status, 'unknown', d);
+    assert.equal(by[d].invalid_evidence, true, d);
+  }
+  assert.equal(by[D(-6)].status, 'completed');
+  assert.equal(by[D(-6)].invalid_evidence, true);
+  assert.equal(by[D(-7)].status, 'planned');
+  assert.equal(by[D(-7)].invalid_evidence, undefined);
+  assert.equal(t.issues.invalid_values, 7);
+  assert.equal(t.complete, false);
+});
+
+test('evidence: invalid values make the read partial, list the day, and refuse a confirmation', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([w({ date: D(-2), hours: 'bad_hours', tss: '9.1xyz' }), done(D(-3), '50')]) }));
+    const s = store(dir);
+    const v = await s.read('workouts');
+    assert.equal(v.status, 'partial');
+    assert.equal(v.snapshots[0].complete, false);
+    assert.deepEqual(v.coverage.invalid_days, [D(-2)]);
+    const c = await s.read('workouts', { confirmations: [{ snapshot: v.snapshots[0].id, start: D(-5), end: D(-1) }] });
+    assert.deepEqual([c.confirmations[0].accepted, c.confirmations[0].reason], [false, 'incomplete_file']);
+    assert.deepEqual(c.coverage.reliable, []);
+  } finally { await cleanup(); }
+});
+
+// Rule (item 3): rows dated after today never contradict a historical window, whatever their status; the
+// TSS column may hold planned scores (unverified). Past non-planned rows outside the window do contradict.
+test('confirmation: future TSS-only or completed-looking rows do not block a historical window', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '40'), w({ date: D(2), tss: '60' }), done(D(4), '70')]) }));
+    const s = store(dir);
+    const id = (await s.read('workouts')).snapshots[0].id;
+    const v = await s.read('workouts', { confirmations: [{ snapshot: id, start: D(-5), end: D(-1) }] });
+    assert.ok(v.confirmations[0].accepted, JSON.stringify(v.confirmations));
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '40'), w({ date: D(-8), tss: '60' })]) }));
+    const id2 = (await s.read('workouts')).snapshots[0].id;
+    const u = await s.read('workouts', { confirmations: [{ snapshot: id2, start: D(-5), end: D(-1) }] });
+    assert.deepEqual([u.confirmations[0].accepted, u.confirmations[0].reason], [false, 'contradicts_content']);
+  } finally { await cleanup(); }
+});
+
+test('confirmation: refused when another candidate of that kind was skipped or a limit was hit', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-ok.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '40')]) }));
+    await put(dir, 'WorkoutExport-bad.zip', 'not a zip');
+    const s = store(dir);
+    const id = (await s.read('workouts')).snapshots[0].id;
+    const v = await s.read('workouts', { confirmations: [{ snapshot: id, start: D(-5), end: D(-1) }] });
+    assert.deepEqual([v.confirmations[0].accepted, v.confirmations[0].reason], [false, 'folder_incomplete']);
+    assert.deepEqual(v.coverage.reliable, []);
+  } finally { await cleanup(); }
+});
+
+test('confirmation: bad caller input is refused, never thrown, also when the folder is empty', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const empty = await store(dir).read('workouts', { confirmations: [{ snapshot: 'abc', start: D(-5), end: D(-1) }] });
+    assert.deepEqual(empty.confirmations, [{ snapshot: 'abc', accepted: false, reason: 'unknown_snapshot' }]);
+    await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-3), '40')]) }));
+    for (const bad of ['x', {}, 5, [null], ['abc']]) {
+      const v = await store(dir).read('workouts', { confirmations: bad });
+      assert.equal(v.confirmations.length, 1, JSON.stringify(bad));
+      assert.equal(v.confirmations[0].accepted, false);
+      assert.ok(['invalid_confirmations', 'unknown_snapshot'].includes(v.confirmations[0].reason));
+    }
+  } finally { await cleanup(); }
+});
+
+// Rule (items 4 and F): WorkoutDay is a calendar day. A value with Z or an offset is ambiguous about which
+// day it means, so the row is rejected and counted. Metric timestamps with an offset are instants.
+test('dates: a WorkoutDay with an offset is rejected; metric times keep their seconds', () => {
+  const t = parseExportTable(workoutsCsv([done('2026-12-10T23:30:00Z', '10'), done('2026-12-10T23:30:00+01:00', '10'), done('2026-12-10 23:30:00', '10')]), { today: TODAY });
+  assert.equal(t.issues.invalid_rows, 2);
+  assert.deepEqual(t.rows.map((r) => r.date), ['2026-12-10']);
+  const m = parseExportTable(metricsCsv([['2026-12-10 06:00:10', 'HRV', '50'], ['2026-12-10 06:00:50', 'HRV', '51'], ['2026-12-10 06:01', 'HRV', '52']]), { today: TODAY });
+  assert.deepEqual(m.rows.map((r) => r.time), ['06:00:10', '06:00:50', '06:01']);
+});
+
+// Item B: a workout matched by WorkoutId that moved carries every date it was seen on.
+test('source ids: a moved workout disputes every date it carries, in either snapshot order', () => {
+  const cols = [...W_COLS, 'WorkoutId'];
+  const row = (date, id) => `${done(date, '40')},"${id}"`;
+  const A = [row(D(-6), 'w-0'), row(D(-4), 'w-1')], B = [row(D(-6), 'w-0'), row(D(-2), 'w-1')];
+  const tab = (rows) => parseExportTable(workoutsCsv(rows, cols), { today: TODAY });
+  for (const [x, y] of [[A, B], [B, A]]) {
+    const v = reconcileExports('workouts', [{ id: 'a', table: tab(x), copies: 1, mtime: 1 }, { id: 'b', table: tab(y), copies: 1, mtime: 2 }], { today: TODAY, dedicatedFolder: true });
+    assert.equal(v.disputes.length, 1);
+    assert.deepEqual(v.disputes[0].dates, [D(-4), D(-2)]);
+    assert.deepEqual(v.coverage.disputed_days, [D(-4), D(-2)]);
+    assert.equal(v.coverage.observed.last, D(-2));
+  }
+  // a third export spanning only D-2 (not D-4) and lacking w-1 is still evidence about that workout
+  const C = [row(D(-3), 'w-2'), row(D(-1), 'w-3')];
+  const v = reconcileExports('workouts', [{ id: 'a', table: tab(A), copies: 1, mtime: 1 }, { id: 'c', table: tab(C), copies: 1, mtime: 2 }], { today: TODAY, dedicatedFolder: true });
+  assert.deepEqual(v.disputes.map((d) => d.dates), []);
+  const v3 = reconcileExports('workouts', [{ id: 'b', table: tab(B), copies: 1, mtime: 1 }, { id: 'c', table: tab(C), copies: 1, mtime: 2 }], { today: TODAY, dedicatedFolder: true });
+  assert.deepEqual(v3.disputes.map((d) => [d.kind, d.dates]), [['presence', [D(-2)]]]);
+  // all three: C has no w-1 although it spans D-2, so it is a third version of the moved workout
+  const all = reconcileExports('workouts', [{ id: 'a', table: tab(A), copies: 1, mtime: 1 }, { id: 'b', table: tab(B), copies: 1, mtime: 2 }, { id: 'c', table: tab(C), copies: 1, mtime: 3 }], { today: TODAY, dedicatedFolder: true });
+  const moved = all.disputes.find((d) => d.dates.includes(D(-4)));
+  assert.deepEqual(moved.dates, [D(-4), D(-2)]);
+  assert.equal(moved.versions.length, 3);
+  assert.ok(moved.versions.some((x) => x.records.length === 0 && x.snapshots.includes('c')));
+});
+
+// Item C: athlete columns are compared per column, id first; a column counts only when filled on every row.
+test('identity: id and name columns in one file are one athlete; ids compare first; partial columns do not count', async () => {
+  const cols = [...W_COLS, 'AthleteId', 'AthleteName'];
+  const row = (date, id, name) => `${done(date, '50')},"${id}","${name}"`;
+  const tab = (rows) => parseExportTable(workoutsCsv(rows, cols), { today: TODAY });
+  const snap = (id, rows) => ({ id, table: tab(rows), copies: 1, mtime: 1 });
+  const one = reconcileExports('workouts', [snap('a', [row(D(-3), '1001', 'Synthetic Runner'), row(D(-2), '1001', 'Synthetic Runner')])], { today: TODAY });
+  assert.equal(one.identity.status, 'single');
+  // same id, different spelling of the name: the id decides
+  const same = reconcileExports('workouts', [snap('a', [row(D(-3), '1001', 'Synthetic Runner')]), snap('b', [row(D(-1), '1001', 'S. Runner')])], { today: TODAY });
+  assert.deepEqual([same.identity.status, same.identity.basis], ['single', 'athlete_id']);
+  // different ids conflict, even in a dedicated folder
+  const diff = reconcileExports('workouts', [snap('a', [row(D(-3), '1001', 'X')]), snap('b', [row(D(-1), '1002', 'X')])], { today: TODAY, dedicatedFolder: true });
+  assert.equal(diff.identity.status, 'conflict');
+  // two ids in one column of one file
+  const multi = reconcileExports('workouts', [snap('a', [row(D(-3), '1001', 'X'), row(D(-2), '1002', 'X')])], { today: TODAY, dedicatedFolder: true });
+  assert.deepEqual([multi.identity.status, multi.identity.reason], ['conflict', 'multi_athlete_file']);
+  // an id on some rows only is not a reliable id: two such files are not proven to be one athlete
+  const part = reconcileExports('workouts', [snap('a', [row(D(-3), '1001', ''), row(D(-2), '', '')]), snap('b', [row(D(-1), '1001', '')])], { today: TODAY });
+  assert.equal(part.identity.status, 'ambiguous');
+});
+
+// Items 6 and E: ZIP entry names with path tricks are never read.
+test('discovery: ZIP entries with absolute, parent, dot, empty or backslash segments are ignored', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const csv = workoutsCsv([done(D(-1), '10')]);
+    await put(dir, 'WorkoutExport-a.zip', zip({ '../workouts.csv': csv, '/workouts.csv': csv, 'a/../workouts.csv': csv, './workouts.csv': csv, 'a//workouts.csv': csv, 'a\\workouts.csv': csv, 'a\u0000/workouts.csv': csv }));
+    const v = await store(dir).read('workouts');
+    assert.equal(v.records.length, 0);
+    assert.equal(v.skipped.unrecognized, 1);
+  } finally { await cleanup(); }
+});
+
+// Item I: a folder that disappears releases that kind's cache.
+test('cache: entries are released when the folder disappears', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const sub = join(dir, 'exports');
+    await put(sub, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-1), '10')]) }));
+    const s = store(sub);
+    await s.read('workouts');
+    assert.equal(s.stats().files, 1);
+    const { rm } = await import('node:fs/promises');
+    await rm(sub, { recursive: true, force: true });
+    assert.equal((await s.read('workouts')).status, 'unavailable');
+    assert.deepEqual([s.stats().files, s.stats().cacheBytes], [0, 0]);
   } finally { await cleanup(); }
 });
