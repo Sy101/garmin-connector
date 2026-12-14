@@ -176,7 +176,10 @@ test('reads laps and downsampled samples from the activity file', async () => {
   assert.equal(d.laps[1].distance_m, 150);
   assert.equal(d.total_samples_in_file, 100);
   assert.equal(d.samples.length, 10);
-  assert.deepEqual(d.samples[1], { t_s: 10, hr: 130, speed_mps: 3, distance_m: 30 });
+  // 10 elapsed-time targets over 0..99 s, 11 s apart: the finish is included (G4)
+  assert.deepEqual(d.samples[1], { t_s: 11, hr: 131, speed_mps: 3, distance_m: 33 });
+  assert.deepEqual(d.samples.at(-1), { t_s: 99, hr: 129, speed_mps: 3, distance_m: 297 });
+  assert.equal(d.laps[1].timer_s, 50);
   s.stop();
 });
 

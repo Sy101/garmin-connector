@@ -1,10 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod';
-import { unzipSync } from 'fflate';
-import { Decoder, Stream } from '@garmin/fitsdk';
 import { createGarminClient, GarminError } from './garmin.js';
-import { READ_ONLY, day, run, daysBetween, shiftDate, localDate } from './shared.js';
+import { READ_ONLY, day, run, result, daysBetween, shiftDate, localDate } from './shared.js';
 
 const CHUNK_DAYS = 28; // smallest per-request window reported for Garmin range endpoints; longer ranges are split
 const MAX_RANGE_DAYS = 366;
@@ -95,14 +93,27 @@ server.registerTool(
   'get_activity_samples',
   {
     title: 'Get laps and samples of a Garmin activity',
-    description: 'Laps (time, distance, heart rate, speed, power, cadence, ascent) and evenly spaced samples over the workout (seconds from start, heart rate, speed in m/s, power, cadence, altitude, distance), read from the activity file.',
+    description:
+      'Laps (elapsed and timer time, distance, heart rate, speed, power, cadence, ascent) and samples evenly spaced over elapsed time from start to finish ' +
+      '(seconds from start, heart rate, speed in m/s, power, cadence, altitude, distance), read from the activity file. ' +
+      'Also reports pauses or gaps in recording, skipped records and how many records carry each sensor value. Units are in meta.units.',
     inputSchema: z.object({
       activity_id: activityId,
-      points: z.number().int().min(10).max(1000).default(200).describe('How many evenly spaced samples to return (max 1000).'),
+      points: z.number().int().min(10).max(1000).default(200).describe('At most this many samples, evenly spaced over elapsed time (max 1000). Fewer are returned if the answer would be too large.'),
     }),
     annotations: READ_ONLY,
   },
-  ({ activity_id, points }) => run(async () => activitySamples(await garmin.getBytes(`/download-service/files/activity/${activity_id}`), points)),
+  ({ activity_id, points }, ctx) =>
+    run(async () => {
+      const fit = await loadFit();
+      const bytes = await garmin.getBytes(`/download-service/files/activity/${activity_id}`, ctx?.mcpReq?.signal);
+      try {
+        const { data, meta } = fit.activitySamples(bytes, points);
+        return result(data, meta);
+      } catch (err) {
+        throw err instanceof fit.FitError ? new GarminError(err.message) : err;
+      }
+    }),
 );
 
 server.registerTool(
@@ -181,35 +192,13 @@ server.registerTool(
   ({ path, params }) => run(() => garmin.get(path, params)),
 );
 
-// Laps and evenly spaced samples from an activity download (a ZIP holding a FIT file, or a bare FIT file).
-function activitySamples(bytes, points) {
-  let fit = bytes;
-  if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
-    const files = unzipSync(bytes, { filter: (f) => f.name.toLowerCase().endsWith('.fit') });
-    fit = Object.values(files)[0];
-    if (!fit) throw new GarminError('This activity has no recorded file (it may have been entered by hand), so there are no laps or samples.');
-  }
-  const decoder = new Decoder(Stream.fromByteArray(fit));
-  if (!decoder.isFIT()) throw new GarminError('Garmin sent an activity file that could not be read.');
-  const { messages } = decoder.read();
-  const records = messages.recordMesgs ?? [];
-  const t0 = records[0]?.timestamp?.getTime();
-  const step = Math.max(1, Math.ceil(records.length / points));
-  const r2 = (x) => (typeof x === 'number' ? Math.round(x * 100) / 100 : x);
-  return {
-    laps: (messages.lapMesgs ?? []).map((l, i) => ({
-      lap: i + 1, start: l.startTime, elapsed_s: r2(l.totalElapsedTime), moving_s: r2(l.totalTimerTime), distance_m: r2(l.totalDistance),
-      avg_hr: l.avgHeartRate, max_hr: l.maxHeartRate, avg_speed_mps: r2(l.enhancedAvgSpeed ?? l.avgSpeed), max_speed_mps: r2(l.enhancedMaxSpeed ?? l.maxSpeed),
-      avg_power: l.avgPower, avg_cadence: l.avgCadence, ascent_m: l.totalAscent, descent_m: l.totalDescent, intensity: l.intensity,
-    })),
-    total_samples_in_file: records.length,
-    samples: records.filter((_, i) => i % step === 0).map((r) => ({
-      t_s: t0 === undefined ? undefined : Math.round((r.timestamp.getTime() - t0) / 1000),
-      hr: r.heartRate, speed_mps: r2(r.enhancedSpeed ?? r.speed), power: r.power, cadence: r.cadence,
-      altitude_m: r2(r.enhancedAltitude ?? r.altitude), distance_m: r2(r.distance),
-    })),
-  };
-}
+// FIT reading lives in its own module (the only user of the FIT SDK), loaded on first use so a build can omit it.
+const loadFit = () =>
+  import('./fit.js').catch((err) => {
+    // Only fit.js itself being absent means a build without FIT support; anything else is a real defect.
+    if (err?.code !== 'ERR_MODULE_NOT_FOUND' || !/^Cannot find module '[^']*[\\/]fit\.js'/.test(err.message)) throw err;
+    throw new GarminError('This version of the extension cannot read activity files. Use get_activity for the summary and splits.');
+  });
 
 // Fetches [path, params] requests in parallel (the client caps how many at once), results in input order.
 // Once one fails, the ones still queued are skipped instead of sent.
