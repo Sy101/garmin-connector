@@ -301,3 +301,69 @@ test('probeCalendar fetches once and reports only counts and the window, never c
     srv.close();
   }
 });
+
+// --- fix round 1: unexpanded recurrence must never read as an empty or complete schedule ---
+// Rule: repeats are not expanded. Every repeating series (RRULE/RDATE) that is not cancelled and starts on or before the
+// requested end could have a repeat in range, so the reply is 'partial' with a warning and meta.recurrence_not_expanded.
+
+test('(a) a daily series that starts before the range still flags the range', () => {
+  const p = parseIcs(cal(...ev('d', 'DTSTART;VALUE=DATE:20261212', 'RRULE:FREQ=DAILY;COUNT=4', 'SUMMARY:Daily')), { zone: 'Europe/Zurich' });
+  const r = selectPlanned(p, { start: '2026-12-13', end: '2026-12-13', today: '2026-12-12' });
+  assert.deepEqual(r.list, []);
+  assert.equal(r.meta.completeness, 'partial');
+  assert.equal(r.meta.recurrence_not_expanded, 1);
+  assert.match(r.meta.warnings.join(' '), /repeat/i);
+});
+
+test('(b) a weekly series whose first date is excluded still flags later dates', () => {
+  const p = parsed(ev('w', 'DTSTART:20261214T060000Z', 'RRULE:FREQ=WEEKLY;COUNT=3', 'EXDATE:20261214T060000Z', 'SUMMARY:Weekly'));
+  const r = selectPlanned(p, { start: TODAY, end: '2026-12-28', today: TODAY });
+  assert.deepEqual(r.list, []);
+  assert.equal(r.meta.completeness, 'partial');
+  assert.equal(r.meta.recurrence_not_expanded, 1);
+  assert.match(r.meta.warnings.join(' '), /repeat/i);
+});
+
+test('(c) an override that moves the first occurrence does not hide the rest of the series', () => {
+  const p = parsed(ev('r', 'DTSTART:20261214T060000Z', 'RRULE:FREQ=WEEKLY;COUNT=3', 'SUMMARY:Weekly'),
+    ev('r', 'RECURRENCE-ID:20261214T060000Z', 'DTSTART:20261215T070000Z', 'SUMMARY:Moved'));
+  const r = selectPlanned(p, { start: TODAY, end: '2026-12-28', today: TODAY });
+  assert.deepEqual(r.list.map((e) => e.title), ['Moved']);
+  assert.equal(r.meta.completeness, 'partial');
+  assert.equal(r.meta.recurrence_not_expanded, 1);
+  assert.match(r.meta.warnings.join(' '), /repeat/i);
+});
+
+test('controls: no recurrence gives empty; a series starting after the range or a cancelled series does not flag it', () => {
+  let r = selectPlanned(parsed(ev('a', 'DTSTART:20261215', 'SUMMARY:x')), { start: '2026-12-16', end: '2026-12-16', today: TODAY });
+  assert.equal(r.meta.completeness, 'empty');
+  assert.equal(r.meta.warnings, undefined);
+  r = selectPlanned(parsed(ev('s', 'DTSTART:20261220', 'RRULE:FREQ=DAILY', 'SUMMARY:later')), { start: TODAY, end: '2026-12-15', today: TODAY });
+  assert.equal(r.meta.completeness, 'empty');
+  assert.equal(r.meta.recurrence_not_expanded, undefined);
+  r = selectPlanned(parsed(ev('c', 'DTSTART:20261212', 'RRULE:FREQ=DAILY', 'STATUS:CANCELLED')), { start: TODAY, end: '2026-12-15', today: TODAY });
+  assert.equal(r.meta.completeness, 'empty');
+  assert.equal(r.meta.recurrence_not_expanded, undefined);
+});
+
+test('(d) the events of a METHOD:CANCEL calendar are cancellations, not planned workouts', () => {
+  const p = parseIcs(['BEGIN:VCALENDAR', 'VERSION:2.0', 'METHOD:CANCEL', ...ev('a', 'DTSTART:20261215', 'SUMMARY:Gone'), 'END:VCALENDAR'].join('\r\n'), { zone: 'UTC' });
+  assert.deepEqual(p.events, []);
+  assert.equal(p.stats.cancelled, 1);
+  const r = selectPlanned(p, { start: TODAY, end: '2026-12-20', today: TODAY });
+  assert.equal(r.meta.cancelled, 1);
+  // METHOD:PUBLISH (what subscriptions normally use) changes nothing.
+  assert.equal(parseIcs(['BEGIN:VCALENDAR', 'METHOD:PUBLISH', ...ev('a', 'DTSTART:20261215'), 'END:VCALENDAR'].join('\r\n'), { zone: 'UTC' }).events.length, 1);
+});
+
+test('(e) a valid IANA TZID wins over a one-offset VTIMEZONE of the same name', () => {
+  const text = cal('BEGIN:VTIMEZONE', 'TZID:America/New_York', 'BEGIN:STANDARD', 'DTSTART:19701101T020000', 'TZOFFSETFROM:-0400', 'TZOFFSETTO:-0500', 'END:STANDARD', 'END:VTIMEZONE',
+    ...ev('a', 'DTSTART;TZID=America/New_York:20260701T200000'));
+  assert.deepEqual(pick(one(text, 'UTC')), { date: '2026-07-02', time: '00:00', timing: 'zoned' }); // EDT, UTC-4
+});
+
+test('(f) IPv4-mapped IPv6 loopback and a trailing-dot localhost count as loopback', () => {
+  for (const raw of [`https://[::ffff:127.0.0.1]/${SECRET}`, `https://[::ffff:7f00:1]/${SECRET}`, `https://localhost./${SECRET}`, `https://LOCALHOST/${SECRET}`]) {
+    assert.equal(validateCalendarLink(raw).problem, 'loopback', raw);
+  }
+});

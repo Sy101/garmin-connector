@@ -37,7 +37,8 @@ const FETCH_PROBLEMS = {
 };
 const fail = (reason) => Object.assign(new UserError(FETCH_PROBLEMS[reason]), { reason });
 
-const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\])$/i;
+// WHATWG URL already turns 0x7f.1, 2130706433 etc. into 127.x; IPv4-mapped IPv6 arrives as [::ffff:7f00:1].
+const LOOPBACK = /^(localhost\.?|127(\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\]|\[::ffff:(7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\])$/i;
 
 // The documented form is a webcal:// link from Settings > Account > Calendar; webcal(s) becomes https. The host is not
 // restricted because TrainingPeaks does not document it. Plain HTTP is allowed only for loopback with the test opt-in.
@@ -181,13 +182,13 @@ function resolve(t, zone, fixedZones) {
   const at = (ms, extra) => ({ ...show(wallIn(ms, zone)), timing: t.utc ? 'utc' : 'zoned', ms, ...extra });
   if (t.utc) return at(t.wallMs);
   if (!t.tzid) return { ...show(t.wallMs), timing: 'floating', wall: t.wallMs };
-  const fixed = fixedZones.get(t.tzid);
-  if (fixed?.size === 1) return at(t.wallMs - [...fixed][0]);
-  const iana = ianaZone(t.tzid);
+  const iana = ianaZone(t.tzid); // a known name beats a feed's VTIMEZONE, which may list only one of its offsets
   if (iana) {
     const { ms, time_note } = wallToInstant(t.wallMs, iana);
     return at(ms, time_note && { time_note });
   }
+  const fixed = fixedZones.get(t.tzid);
+  if (fixed?.size === 1) return at(t.wallMs - [...fixed][0]);
   return { ...show(t.wallMs), timing: 'unknown_zone', wall: t.wallMs, tzid: t.tzid };
 }
 
@@ -219,7 +220,7 @@ function addEnd(out, ev, start, zone, fixedZones) {
 export function parseIcs(text, { zone = localZone() } = {}) {
   const stats = { skipped: 0, cancelled: 0, revisions: 0, unknown_zone: 0, recurrence_not_expanded: 0 };
   const raw = [], fixedZones = new Map(), stack = [];
-  let ev = null, tz = null, truncated = 0, ended = false;
+  let ev = null, tz = null, truncated = 0, ended = false, cancelAll = false;
   for (const line of String(text).replace(/\r\n?/g, '\n').replace(/\n[ \t]/g, '').split('\n')) { // unfold first
     const p = prop(line);
     if (!p) continue;
@@ -247,7 +248,8 @@ export function parseIcs(text, { zone = localZone() } = {}) {
     if (top === 'VEVENT' && ev) {
       if (p.name === 'EXDATE') (ev.EXDATE ??= []).push(...p.value.split(',').map((x) => x.trim()));
       else ev[p.name] = p; // VALARM and other nested components are never read: alarm text is not the workout's
-    } else if (top === 'VTIMEZONE' && tz && p.name === 'TZID') tz.id = p.value.trim();
+    } else if (top === 'VCALENDAR' && p.name === 'METHOD') cancelAll = p.value.trim().toUpperCase() === 'CANCEL'; // RFC 5546: every entry is a cancellation
+    else if (top === 'VTIMEZONE' && tz && p.name === 'TZID') tz.id = p.value.trim();
     else if ((top === 'STANDARD' || top === 'DAYLIGHT') && tz && p.name === 'TZOFFSETTO') tz.offsets.add(offsetMs(p.value));
   }
   if (ev) truncated++;
@@ -270,14 +272,15 @@ export function parseIcs(text, { zone = localZone() } = {}) {
   // shortcut: an override or EXDATE matches the first occurrence by its literal value; equal instants written differently are missed.
   const replaced = new Set(entries.filter((e) => e['RECURRENCE-ID']).map((e) => `${e.UID?.value.trim()}\u0000${e['RECURRENCE-ID'].value.trim()}`));
 
-  const events = [], cancelledDates = [];
+  const events = [], cancelledDates = [], series = [];
   for (const e of entries) {
     const t = icsTime(e.DTSTART);
     if (!t) { stats.skipped++; continue; }
     const start = resolve(t, zone, fixedZones);
-    if (e.STATUS?.value.trim().toUpperCase() === 'CANCELLED') { stats.cancelled++; cancelledDates.push(start.date); continue; }
+    // A cancelling revision of a moved entry is counted on its revised (new) date, the only one the winning revision carries.
+    if (cancelAll || e.STATUS?.value.trim().toUpperCase() === 'CANCELLED') { stats.cancelled++; cancelledDates.push(start.date); continue; }
     const repeats = !!(e.RRULE || e.RDATE);
-    if (repeats) stats.recurrence_not_expanded++;
+    if (repeats) stats.recurrence_not_expanded++, series.push(start.date); // counted even when its first date is replaced or excluded below
     const first = e.DTSTART.value.trim();
     if (repeats && (replaced.has(`${e.UID?.value.trim()}\u0000${first}`) || e.EXDATE?.includes(first))) continue; // shown by its override, or excluded
     const out = { date: start.date, time: start.time, timing: start.timing, time_note: start.time_note };
@@ -293,18 +296,18 @@ export function parseIcs(text, { zone = localZone() } = {}) {
   }
   events.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); // stable for paging by offset
   const complete = ended && !truncated;
-  const parsed = { events: events.map(([, o]) => o), cancelledDates, stats, complete, zone };
-  parsed.warnings = warnings(parsed, parsed.events);
+  const parsed = { events: events.map(([, o]) => o), cancelledDates, series, stats, complete, zone };
+  parsed.warnings = warnings(parsed, parsed.events, series.length);
   return parsed;
 }
 
-function warnings({ stats, complete }, events) {
-  const unknown = events.filter((e) => e.timing === 'unknown_zone').length, repeating = events.filter((e) => e.recurrence === 'not_expanded').length;
+function warnings({ stats, complete }, events, repeating) {
+  const unknown = events.filter((e) => e.timing === 'unknown_zone').length;
   return [
     !complete && 'The calendar feed looked incomplete (cut off), so some entries may be missing. Try again later.',
     stats.skipped && `${stats.skipped} calendar entries could not be read and were left out.`,
     unknown && `${unknown} entries use a time zone this extension cannot read; their times are shown as written in the feed.`,
-    repeating && `${repeating} repeating entries show only their first date; later repeats are not listed.`,
+    repeating && `${repeating} repeating entries are not expanded: only first dates and moved dates are listed, so other repeats may be missing.`,
   ].filter(Boolean);
 }
 
@@ -318,10 +321,12 @@ export function selectPlanned(parsed, { start, end, today, offset = 0, retrieved
   if (start < win.start) missing.push({ start, end: end < win.start ? end : shiftDate(win.start, -1), reason: 'outside_feed_window' });
   if (end > win.end) missing.push({ start: start > win.end ? start : shiftDate(win.end, 1), end, reason: 'outside_feed_window' });
   const cancelled = parsed.cancelledDates.filter((d) => d >= start && d <= end).length;
-  const repeating = inRange.filter((e) => e.recurrence === 'not_expanded').length;
+  // Repeats are never expanded (rule): any live series starting by `end` might repeat in range, even after UNTIL or COUNT
+  // ends it (not evaluated), so such a reply is never 'empty' or 'complete'.
+  const repeating = parsed.series.filter((d) => d <= end).length;
   const unknown = inRange.filter((e) => e.timing === 'unknown_zone').length;
   const warn = [
-    ...warnings(parsed, inRange),
+    ...warnings(parsed, inRange, repeating),
     missing.length && `The TrainingPeaks calendar only covers about ${FEED_WINDOW.days_back} days back and ${FEED_WINDOW.days_ahead} days ahead (${win.start} to ${win.end}), so other dates are unknown, not free. For past workouts use tp_workouts.`,
   ].filter(Boolean);
   const meta = {
@@ -332,7 +337,7 @@ export function selectPlanned(parsed, { start, end, today, offset = 0, retrieved
     retrieved_at: retrievedAt,
     feed_delay: FEED_DELAY,
     local_time_zone: parsed.zone,
-    completeness: !covered && !inRange.length ? 'unavailable' : missing.length || !parsed.complete ? 'partial' : inRange.length ? 'complete' : 'empty',
+    completeness: !covered && !inRange.length ? 'unavailable' : missing.length || !parsed.complete || repeating ? 'partial' : inRange.length ? 'complete' : 'empty',
     ...(missing.length && { missing_windows: missing }),
     ...(cancelled && { cancelled }),
     ...(repeating && { recurrence_not_expanded: repeating }),
