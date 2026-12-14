@@ -5,7 +5,7 @@ import { unzipSync } from 'fflate';
 import { Decoder, Stream } from '@garmin/fitsdk';
 import { createGarminClient, GarminError } from './garmin.js';
 import { READ_ONLY, day, run, result, daysBetween, shiftDate, localDate } from './shared.js';
-import { listActivity, activityDetail, linkedWorkouts, profileSummary, heartRateZones, safeError, optional } from './activities.js';
+import { listActivity, activityDetail, linkedWorkouts, profileSummary, heartRateZones, safeError, optional, required, stripIdentity } from './activities.js';
 
 const CHUNK_DAYS = 28; // smallest per-request window reported for Garmin range endpoints; longer ranges are split
 const MAX_RANGE_DAYS = 366;
@@ -64,7 +64,7 @@ server.registerTool(
       end_date: day.optional().describe('Only activities on or before this day, YYYY-MM-DD.'),
       limit: z.number().int().min(1).max(100).default(20).describe('How many to return (max 100).'),
       offset: z.number().int().min(0).default(0).describe('Skip this many, to page through older activities.'),
-      activity_type: z.string().optional().describe('Optional Garmin type key, e.g. running, cycling, swimming, strength_training.'),
+      activity_type: z.string().regex(/^\S+$/, 'A type key such as running').optional().describe('Optional Garmin type key, e.g. running, cycling, swimming, strength_training.'),
     }),
     annotations: READ_ONLY,
   },
@@ -80,8 +80,9 @@ server.registerTool(
       const next = (n) => ({ start_date, end_date, activity_type, offset: offset + n, limit });
       const meta = { source: 'garmin', units: UNITS, ...((start_date || end_date) && { requested: { start: start_date, end: end_date } }) };
       if (!list.length) meta.completeness = 'empty';
-      // A full page may or may not have older activities after it; continuation is kept for known remaining records (size cuts).
-      meta.warnings = list.length >= limit ? [`This page is full: older activities may follow at offset ${offset + list.length}.`, DRIFT] : offset > 0 ? [DRIFT] : undefined;
+      // A full page continues (the next page may be empty); a size cut replaces this continuation, so there is one next offset.
+      if (list.length >= limit) Object.assign(meta, { completeness: 'partial', continuation: next(list.length) });
+      meta.warnings = list.length >= limit ? ['This page is full: older activities may follow; the next page may be empty.', DRIFT] : offset > 0 ? [DRIFT] : undefined;
       if (!meta.warnings) delete meta.warnings;
       return result(list, meta, { next });
     }),
@@ -105,14 +106,14 @@ server.registerTool(
         garmin.get(`/activity-service/activity/${activity_id}`, undefined, signal).catch((err) => { throw safeError(err, 'activity with this activityId'); }),
         optional(garmin.get(`/activity-service/activity/${activity_id}/workouts`, undefined, signal), 'linked workouts'),
       ]);
-      if (!activity || typeof activity !== 'object') throw new GarminError('Garmin sent an empty reply for this activity. Try again later.');
+      required(activity, 'this activity');
       const meta = { source: 'garmin', units: UNITS, warnings: [] };
       if (workouts.failed) Object.assign(meta, { completeness: 'partial', warnings: [workouts.failed] });
       if (include_raw) meta.warnings.push("Raw Garmin reply: it can include location and other personal details. Quote only what the user asked for.");
       if (!meta.warnings.length) delete meta.warnings;
       return result({
-        activity: include_raw ? activity : activityDetail(activity),
-        ...(!workouts.failed && { linked_workouts: linkedWorkouts(workouts.value, include_raw) }),
+        activity: include_raw ? stripIdentity(activity) : activityDetail(activity),
+        ...(!workouts.failed && { linked_workouts: stripIdentity(linkedWorkouts(workouts.value, include_raw)) }),
       }, meta);
     }),
 );
@@ -184,7 +185,7 @@ server.registerTool(
       const meta = { source: 'garmin' };
       if (zones.missing) meta.warnings = ['Garmin has no heart rate zones for this account.'];
       if (zones.failed) Object.assign(meta, { completeness: 'partial', warnings: [zones.failed] });
-      return result({ profile: profileSummary(profile), heart_rate_zones: zones.failed ? undefined : heartRateZones(zones.value) }, meta);
+      return result({ profile: profileSummary(required(profile, 'the profile settings')), heart_rate_zones: zones.failed ? undefined : heartRateZones(zones.value) }, meta);
     }),
 );
 
@@ -194,7 +195,7 @@ server.registerTool(
     title: 'Read any Garmin Personal API endpoint',
     description:
       'Advanced: read-only GET of a Garmin Personal API endpoint the other tools do not cover. Use it only when the user explicitly asks for such data; prefer the dedicated tools. ' +
-      "Returns Garmin's raw, unfiltered reply, which can include location and other personal details: quote only what the user asked for. " +
+      "Returns Garmin's raw reply, not minimized: it can include location and other personal details, so quote only what the user asked for. The account owner's identity fields are dropped unless include_raw is true. " +
       'Put query parameters in params as strings, never in path. Examples: ' +
       'path /activity-service/activity/activityTypes/simple (valid activity_type keys); ' +
       'path /goal-service/goal/user/effective/weightgoal/{start}/{end}; ' +
@@ -207,10 +208,15 @@ server.registerTool(
         .refine((p) => !p.includes('..'), 'No ".." in paths')
         .describe('Endpoint path starting with /<name>-service/.'),
       params: z.record(z.string(), z.string()).optional().describe('Query parameters, all values as strings, e.g. {"todayDate": "2026-12-01"}.'),
+      include_raw: z.boolean().default(false).describe("Keep the account owner's identity fields (names, user ids, e-mail, profile images), dropped by default. Only when the user explicitly asks for them."),
     }),
     annotations: READ_ONLY,
   },
-  ({ path, params }, ctx) => run(() => garmin.get(path, params, ctx?.mcpReq?.signal).catch((err) => { throw safeError(err, 'data from this endpoint'); })),
+  ({ path, params, include_raw }, ctx) =>
+    run(async () => {
+      const reply = await garmin.get(path, params, ctx?.mcpReq?.signal).catch((err) => { throw safeError(err, 'data from this endpoint'); });
+      return include_raw ? reply : stripIdentity(reply);
+    }),
 );
 
 // Laps and evenly spaced samples from an activity download (a ZIP holding a FIT file, or a bare FIT file).

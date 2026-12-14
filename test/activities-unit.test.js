@@ -1,38 +1,190 @@
-// safeError and optional() from src/activities.js: safe text from the status alone, transport fields kept.
-import { test } from 'node:test';
+// safeError and optional() from src/activities.js: safe text, transport codes, and the old client's text as fallback.
+// The transport contract (085d756): GarminError with fixed text and an own `code`, `retryAt` (ms) for busy.
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { safeError, optional } from '../src/activities.js';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync, copyFileSync, rmSync } from 'node:fs';
+import * as A from '../src/activities.js';
 import { GarminError } from '../src/garmin.js';
 
+const KEY_PAGE = 'https://connect.garmin.com/app/settings/personalApiToken';
+const RETRY = Date.UTC(2026, 11, 14, 12, 0, 0);
 const leaky = (status, extra = {}) => Object.assign(new GarminError(`Garmin returned HTTP ${status} for /x-service/ZZPRIV: body C:\\Users\\zzpriv`, status), extra);
+// The transport's errors, rebuilt as plain fakes: text that must not be trusted, an own code, status where it has one.
+const fake = (code, status, extra = {}) => Object.assign(new GarminError('ZZPRIV untrusted text', status), { code, ...extra });
 
 test('safeError drops path and body for every status, keeps status, code and retryAt', () => {
   for (const status of [400, 401, 403, 404, 418, 429, 500, 503, undefined]) {
-    const e = safeError(leaky(status, { code: 'busy', retryAt: Date.UTC(2026, 11, 14, 12, 0, 0) }), 'this activity');
+    const e = A.safeError(leaky(status, { code: 'http', retryAt: RETRY }), 'this activity');
     assert.ok(e instanceof GarminError);
     assert.doesNotMatch(e.message, /zzpriv|x-service/i, String(status));
     assert.equal(e.status, status);
-    assert.equal(e.code, 'busy');
-    assert.match(e.message, /2026-12-14T12:00:00\.000Z/);
+    assert.equal(e.code, 'http');
   }
-  assert.match(safeError(leaky(401), 'x').message, /Create Key/);
+  assert.match(A.safeError(leaky(401), 'x').message, /Create Key/);
 });
 
-test('safeError passes fixed client text and non-Garmin errors through unchanged', () => {
+test('safeError passes fixed old-client text and non-Garmin errors through unchanged', () => {
   const fixed = new GarminError('Could not reach Garmin (timed out). Check the internet connection and try again.');
-  assert.equal(safeError(fixed, 'x'), fixed);
+  assert.equal(A.safeError(fixed, 'x'), fixed);
   const other = new TypeError('internal');
-  assert.equal(safeError(other, 'x'), other);
-  assert.doesNotMatch(safeError(Object.assign(leaky(500), { retryAt: 'not a date' }), 'x').message, /after/);
+  assert.equal(A.safeError(other, 'x'), other);
+  assert.doesNotMatch(A.safeError(Object.assign(leaky(500), { retryAt: 'not a date' }), 'x').message, /after/);
 });
 
-test('optional: 404 and empty are missing, auth and cancellation throw, other failures are a safe gap', async () => {
-  assert.deepEqual(await optional(Promise.reject(leaky(404)), 'linked workouts'), { value: null, missing: true });
-  assert.deepEqual(await optional(Promise.resolve(null), 'linked workouts'), { value: null });
-  await assert.rejects(optional(Promise.reject(leaky(401)), 'linked workouts'), /Create Key/);
-  await assert.rejects(optional(Promise.reject(new GarminError('Garmin did not accept the key: …', 403)), 'x'), /did not accept/);
-  await assert.rejects(optional(Promise.reject(new GarminError('Skipped: an earlier part of this request failed.')), 'x'), /Skipped/);
-  const gap = await optional(Promise.reject(leaky(503)), 'linked workouts');
+// Expected classes per transport code, for the main call (safeError) and each optional part (optional()).
+const KEY_CODES = ['missing_key', 'placeholder_key', 'malformed_key', 'bad_key'];
+const EXPECT = {
+  timeout: /time/i, offline: /connection|reach/i, too_large: /too large/i,
+  not_shared: /does not share/i, http: /HTTP 500/, bad_reply: /could not be read/i,
+};
+const PARTS = ['linked workouts', 'heart rate zones'];
+
+async function checkMain(err, code, M = A) {
+  const e = M.safeError(err, 'this activity');
+  assert.ok(e instanceof Error, code);
+  assert.doesNotMatch(e.message, /zzpriv/i, code);
+  assert.equal(e.code, code, `${code}: code kept`);
+  if (KEY_CODES.includes(code)) assert.ok(e.message.includes(KEY_PAGE) && /Create Key/.test(e.message), `${code}: key steps`);
+  if (code === 'cancelled') assert.match(e.message, /cancel/i);
+  if (code === 'busy') { assert.ok(e.message.includes(new Date(err.retryAt).toISOString()), 'busy: retry time'); assert.equal(e.retryAt, err.retryAt); }
+  if (EXPECT[code]) assert.match(e.message, EXPECT[code], code);
+  if (!['bad_reply'].includes(code)) assert.doesNotMatch(e.message, /could not be read/i, `${code}: not the generic text`);
+}
+
+async function checkOptional(err, code, M = A) {
+  for (const part of PARTS) {
+    const p = M.optional(Promise.reject(err), part);
+    if (KEY_CODES.includes(code)) await assert.rejects(p, (e) => e.code === code && e.message.includes(KEY_PAGE), `${part} ${code}: fatal with key steps`);
+    else if (code === 'cancelled') await assert.rejects(p, (e) => e.code === 'cancelled', `${part}: cancelled is rethrown`);
+    else if (code === 'no_data') assert.deepEqual(await p, { value: null, missing: true });
+    else {
+      const r = await p;
+      assert.equal(typeof r.failed, 'string', `${part} ${code}: a gap, not fatal`);
+      assert.doesNotMatch(r.failed, /zzpriv/i);
+      if (code === 'busy') assert.ok(r.failed.includes(new Date(err.retryAt).toISOString()), 'busy: retry time in the warning');
+      if (EXPECT[code]) assert.match(r.failed, EXPECT[code], `${part} ${code}`);
+    }
+  }
+}
+
+test('plain fake transport errors are classified by own code, not by their text', async () => {
+  const cases = [
+    ...KEY_CODES.map((c) => fake(c, c === 'bad_key' ? 401 : undefined)),
+    fake('busy', 429, { retryAt: RETRY }), fake('timeout'), fake('cancelled'), fake('offline'), fake('too_large'),
+    fake('bad_reply'), fake('not_shared', 403), fake('no_data', 404), fake('http', 500),
+  ];
+  for (const err of cases) {
+    await checkMain(err, err.code);
+    await checkOptional(err, err.code);
+  }
+});
+
+test('codes that only exist on Object.prototype are unknown codes, classified by status', async () => {
+  for (const code of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    const e = A.safeError(fake(code, 500), 'this activity');
+    assert.match(e.message, /HTTP 500/, code);
+    assert.doesNotMatch(e.message, /zzpriv/i);
+    assert.equal(typeof (await A.optional(Promise.reject(fake(code, 500)), 'linked workouts')).failed, 'string', code);
+  }
+});
+
+test('optional: an empty reply (null, {}, []) is missing, like a 404', async () => {
+  for (const v of [null, {}, []]) assert.deepEqual(await A.optional(Promise.resolve(v), 'heart rate zones'), { value: null, missing: true }, JSON.stringify(v));
+  assert.deepEqual(await A.optional(Promise.resolve([{ zone1Floor: 0 }]), 'heart rate zones'), { value: [{ zone1Floor: 0 }] });
+  assert.deepEqual(A.linkedWorkouts({}, false), []);
+  assert.deepEqual(A.linkedWorkouts([{}, null], true), []);
+});
+
+test('old client fallback: 404 missing, 401 and Skipped rethrown, other statuses a safe gap', async () => {
+  assert.deepEqual(await A.optional(Promise.reject(leaky(404)), 'linked workouts'), { value: null, missing: true });
+  await assert.rejects(A.optional(Promise.reject(leaky(401)), 'linked workouts'), /Create Key/);
+  await assert.rejects(A.optional(Promise.reject(new GarminError('Garmin did not accept the key: …', 403)), 'x'), /did not accept/);
+  await assert.rejects(A.optional(Promise.reject(new GarminError('Skipped: an earlier part of this request failed.')), 'x'), /Skipped/);
+  const gap = await A.optional(Promise.reject(leaky(503)), 'linked workouts');
   assert.match(gap.failed, /^Linked workouts could not be read/);
   assert.doesNotMatch(gap.failed, /zzpriv|x-service/i);
+});
+
+test('stripIdentity: one rule removes owner and user identity at any depth and keeps look-alike data', () => {
+  assert.equal(typeof A.stripIdentity, 'function');
+  const input = {
+    activityId: 21_234_567_890, activityName: "Owner's ride", ownerId: 1, ownerFullName: 'ZZID', ownerProfileImageUrlSmall: 'u', owner: { fullName: 'ZZID' },
+    userProfileId: 1, userProfilePK: 1, userId: 1, userNumber: 1, userName: 'ZZID', userDisplayName: 'ZZID', userFullName: 'ZZID', profileId: 1,
+    displayName: 'ZZID', fullName: 'ZZID', firstName: 'ZZID', lastName: 'ZZID', nickname: 'ZZID', email: 'ZZID', 'e-mail': 'ZZID', emailAddress: 'ZZID', profileImageUrlLarge: 'u',
+    list: [{ userProfilePK: 2, nested: [{ displayName: 'ZZID', keep: 0 }] }],
+    displayNameOfCourse: 'Lakeside loop', ownerless: false, ownershipCount: 0, nicknameCount: 0, userMaxHeartRate: 190, deviceId: 777, startLatitude: 1.5, empty: [], zero: 0, no: false,
+  };
+  assert.deepEqual(A.stripIdentity(input), {
+    activityId: 21_234_567_890, activityName: "Owner's ride", list: [{ nested: [{ keep: 0 }] }],
+    displayNameOfCourse: 'Lakeside loop', ownerless: false, ownershipCount: 0, nicknameCount: 0, userMaxHeartRate: 190, deviceId: 777, startLatitude: 1.5, empty: [], zero: 0, no: false,
+  });
+  assert.deepEqual(A.stripIdentity([null, 1, 'a']), [null, 1, 'a']);
+});
+
+// The real transport module from the transport branch, copied beside this branch's activities.js and shared.js.
+const TRANSPORT = '085d756';
+const dir = new URL(`../node_modules/.cache/activities-transport-${process.pid}/`, import.meta.url);
+let T, AT, transportMissing;
+before(async () => {
+  try {
+    const src = execFileSync('git', ['show', `${TRANSPORT}:src/garmin.js`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(new URL('garmin.js', dir), src);
+    copyFileSync(new URL('../src/shared.js', import.meta.url), new URL('shared.js', dir));
+    copyFileSync(new URL('../src/activities.js', import.meta.url), new URL('activities.js', dir));
+    T = await import(new URL('garmin.js', dir).href);
+    AT = await import(new URL('activities.js', dir).href);
+  } catch {
+    transportMissing = `transport commit ${TRANSPORT} not available`;
+  }
+});
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const jwt = ['e30', Buffer.from(JSON.stringify({ exp: 9e9 })).toString('base64url'), 's'].join('.');
+// A fake fetch: POST gives a token, GET runs `onGet`. It never touches the network.
+const fakeFetch = (onGet) => async (url, init) => {
+  if (init.method === 'POST') return new Response(jwt);
+  return onGet(init.signal);
+};
+const never = (signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+const failWith = async (client, signal) => {
+  try {
+    await client.get('/activity-service/activity/5', undefined, signal);
+  } catch (err) {
+    return err;
+  }
+  assert.fail('expected the transport to fail');
+};
+
+test('real transport errors: main call and each optional part', async (t) => {
+  if (transportMissing) return t.skip(transportMissing);
+  const scenarios = [
+    ['missing_key', () => T.createGarminClient('', { fetchImpl: fakeFetch(() => assert.fail('no network')) })],
+    ['placeholder_key', () => T.createGarminClient('${user_config.garmin_api_key}', { fetchImpl: fakeFetch(() => assert.fail('no network')) })],
+    ['malformed_key', () => T.createGarminClient('two words\nkey', { fetchImpl: fakeFetch(() => assert.fail('no network')) })],
+    ['bad_key', () => T.createGarminClient('k', { fetchImpl: async () => new Response('', { status: 401 }) })],
+    ['busy', () => T.createGarminClient('k', { deadlineMs: 2_000, fetchImpl: fakeFetch(async () => new Response('', { status: 429, headers: { 'retry-after': '3600' } })) })],
+    ['timeout', () => T.createGarminClient('k', { deadlineMs: 50, fetchImpl: fakeFetch(never) })],
+    ['offline', () => T.createGarminClient('k', { fetchImpl: fakeFetch(async () => { throw new TypeError('fetch failed'); }) })],
+    ['too_large', () => T.createGarminClient('k', { fetchImpl: fakeFetch(async () => new Response('{}', { headers: { 'content-length': String(T.LIMITS.jsonBytes + 1) } })) })],
+    ['bad_reply', () => T.createGarminClient('k', { fetchImpl: fakeFetch(async () => new Response('not json')) })],
+    ['not_shared', () => T.createGarminClient('k', { fetchImpl: fakeFetch(async () => new Response('', { status: 403 })) })],
+    ['no_data', () => T.createGarminClient('k', { fetchImpl: fakeFetch(async () => new Response('', { status: 404 })) })],
+    ['http', () => T.createGarminClient('k', { fetchImpl: fakeFetch(async () => new Response('', { status: 500 })) })],
+  ];
+  for (const [code, make] of scenarios) {
+    const err = await failWith(make());
+    assert.equal(err.code, code, `transport gave ${err.code} for the ${code} scenario`);
+    // This branch's activities.js, bound to the transport's GarminError class.
+    await checkMain(err, code, AT);
+    await checkOptional(err, code, AT);
+  }
+  const ac = new AbortController();
+  const pending = failWith(T.createGarminClient('k', { fetchImpl: fakeFetch(never) }), ac.signal);
+  setTimeout(() => ac.abort(), 20);
+  const err = await pending;
+  assert.equal(err.code, 'cancelled');
+  await checkMain(err, 'cancelled', AT);
+  await checkOptional(err, 'cancelled', AT);
 });
