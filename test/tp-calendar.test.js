@@ -1,5 +1,6 @@
 // Unit tests for the TrainingPeaks calendar (iCal) module: parsing, time zones, revisions, link validation, window metadata.
 // Synthetic feeds only. Expected instants are worked out by hand from the published zone rules, not from the code under test.
+import { blocked } from './no-network.js'; // first: no test below can reach a non-loopback host
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -468,14 +469,14 @@ test('D1 repro: an unknown-zone event written the evening before the range makes
   assert.match(r.meta.warnings.join(' '), /time zone/i);
 });
 
-test('D1 edges: written one day around either edge flags the range; two days away does not', () => {
+test('D1 edges (widened in round 4): written up to two days around either edge flags the range; three days away does not', () => {
   const range = { start: '2026-12-15', end: '2026-12-17', today: TODAY };
-  for (const day of ['20261214', '20261215', '20261217', '20261218']) {
+  for (const day of ['20261213', '20261214', '20261215', '20261217', '20261218', '20261219']) {
     const r = selectPlanned(zurich(ev('u', `${ET}${day}T120000`)), range);
     assert.equal(r.meta.completeness, 'partial', day);
     assert.equal(r.meta.unknown_zone, 1, day);
   }
-  for (const day of ['20261213', '20261219']) {
+  for (const day of ['20261212', '20261220']) {
     const r = selectPlanned(zurich(ev('u', `${ET}${day}T120000`)), range);
     assert.equal(r.meta.completeness, 'empty', day);
     assert.equal(r.meta.unknown_zone, undefined, day);
@@ -524,31 +525,51 @@ test('(r3-1) a fold inside a multi-byte character keeps the character (2, 3 and 
   }
 });
 
-// 2 and 3: redirect limit and private addresses on every hop.
-test('(r3-2, r3-3) redirects: exactly the limit passes, one more and loops are refused; private targets are refused', async () => {
-  const srv = createServer((req, res) => {
-    const m = /^\/r\/(\d+)$/.exec(req.url);
-    if (m && +m[1] > 0) return res.writeHead(302, { location: `/r/${+m[1] - 1}` }).end();
-    if (m) return res.end(cal(...ev('a', 'DTSTART:20261215', 'SUMMARY:end')));
-    if (req.url === '/loop') return res.writeHead(302, { location: '/loop' }).end();
-    if (req.url.startsWith('/to/')) return res.writeHead(302, { location: decodeURIComponent(req.url.slice(4)) }).end();
-    res.writeHead(404).end();
-  }).listen(0, '127.0.0.1');
-  await once(srv, 'listening');
-  const base = `http://127.0.0.1:${srv.address().port}`;
-  const get = (p) => fetchCalendarText(base + p, { allowLoopback: true });
+// Replaces fetch for one test: records every URL asked for and answers from `route`; it never opens a socket.
+async function withFakeFetch(route, fn) {
+  const asked = [], saved = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    asked.push(url);
+    const r = route(new URL(url));
+    if (!r) throw new TypeError('fake fetch: no route');
+    return r;
+  };
   try {
-    assert.match(await get('/r/3'), /SUMMARY:end/);
-    await assert.rejects(get('/r/4'), (e) => e.reason === 'redirected');
-    await assert.rejects(get('/loop'), (e) => e.reason === 'redirected');
-    for (const target of ['https://10.0.0.1/a.ics', 'https://172.16.5.4/a.ics', 'https://192.168.1.1/a.ics', 'https://169.254.169.254/a.ics', 'https://100.64.0.1/a.ics',
-      'https://[fc00::1]/a.ics', 'https://[fd12::1]/a.ics', 'https://[fe80::1]/a.ics', 'https://0.0.0.1/a.ics', 'https://[::ffff:10.0.0.1]/a.ics']) {
-      await assert.rejects(get('/to/' + encodeURIComponent(target)), (e) => e.reason === 'redirected', target);
-    }
+    await fn(asked);
   } finally {
-    srv.closeAllConnections();
-    srv.close();
+    globalThis.fetch = saved;
   }
+}
+const FEED = 'https://feed.example';
+const redirectTo = (location) => new Response(null, { status: 302, headers: { location } });
+
+// 2 and 3 (rewritten in round 4): redirect limit and refused targets, with a fake fetch so a missing refusal can never connect.
+test('(r3-2, r3-3) redirects: exactly the limit passes, one more and loops are refused; refused targets are never requested', async () => {
+  const route = (u) => {
+    const m = /^\/r\/(\d+)$/.exec(u.pathname);
+    if (u.host !== 'feed.example') return null;
+    if (m && +m[1] > 0) return redirectTo(`/r/${+m[1] - 1}`);
+    if (m) return new Response(cal(...ev('a', 'DTSTART:20261215', 'SUMMARY:end')));
+    if (u.pathname === '/loop') return redirectTo('/loop');
+    if (u.pathname === '/to') return redirectTo(u.searchParams.get('t'));
+    return new Response('', { status: 404 });
+  };
+  await withFakeFetch(route, async (asked) => {
+    assert.match(await fetchCalendarText(`${FEED}/r/3`), /SUMMARY:end/);
+    assert.deepEqual(asked.map((x) => new URL(x).pathname), ['/r/3', '/r/2', '/r/1', '/r/0']);
+    asked.length = 0;
+    await assert.rejects(fetchCalendarText(`${FEED}/r/4`), (e) => e.reason === 'redirected');
+    assert.ok(!asked.some((x) => x.endsWith('/r/0')), 'stops before the fifth request');
+    await assert.rejects(fetchCalendarText(`${FEED}/loop`), (e) => e.reason === 'redirected');
+    const targets = ['https://10.0.0.1/a.ics', 'https://172.16.5.4/a.ics', 'https://192.168.1.1/a.ics', 'https://169.254.169.254/a.ics', 'https://100.64.0.1/a.ics',
+      'https://[fc00::1]/a.ics', 'https://[fd12::1]/a.ics', 'https://[fe80::1]/a.ics', 'https://0.0.0.1/a.ics', 'https://[::ffff:10.0.0.1]/a.ics',
+      'https://127.0.0.1/a.ics', 'https://localhost/a.ics', 'https://[::1]/a.ics', 'https://sub.localhost/a.ics', // loopback, no opt-in
+      'http://feed2.example/a.ics', 'ftp://feed2.example/a', 'https://user:pw@feed2.example/a.ics']; // scheme and credentials
+    asked.length = 0;
+    for (const t of targets) await assert.rejects(fetchCalendarText(`${FEED}/to?t=${encodeURIComponent(t)}`), (e) => e.reason === 'redirected', t);
+    assert.deepEqual([...new Set(asked.map((x) => new URL(x).host))], ['feed.example'], 'only the first hop was ever requested');
+  });
 });
 
 test('(r3-3) the typed link: private literals are refused, IPv4-compatible loopback is loopback, public addresses pass', () => {
@@ -568,4 +589,153 @@ test('(r3-5) a timed event from the evening before into the range is listed; one
   const r = selectPlanned(p, { start: '2026-12-15', end: '2026-12-15', today: TODAY });
   assert.deepEqual(r.list.map((e) => [e.title, e.date, e.end_date]), [['night', '2026-12-14', '2026-12-15'], ['dur', '2026-12-14', '2026-12-15']]);
   assert.equal(p.events.find((e) => e.title === 'midnight').end_date, undefined);
+});
+
+// --- fix round 4 ---
+
+test('(r4-C) the test network guard refuses non-loopback hosts before connecting', async () => {
+  const before = blocked.length;
+  await assert.rejects(fetch('https://10.0.0.1/'), /test network guard/);
+  assert.equal(blocked.length, before + 1);
+});
+
+// A: an end more than 366 days after the start, or not finite, is not a reliable end.
+const BOUND_MIN = 366 * 1440;
+const NORMAL = ev('n', 'DTSTART:20261215T080000Z', 'DTEND:20261215T090000Z', 'SUMMARY:normal');
+test('(r4-A) an absurd or out-of-range end never throws; the entry is listed by its start without end or duration', () => {
+  const cases = {
+    'timed P999999999D': ['DTSTART:20261214T080000Z', 'DURATION:P999999999D'],
+    'floating PT99999999999999H': ['DTSTART:20261214T080000', 'DURATION:PT99999999999999H'],
+    'zoned P999999999W': ['DTSTART;TZID=Europe/Zurich:20261214T080000', 'DURATION:P999999999W'],
+    'unknown zone P999999999D': ['DTSTART;TZID=Nowhere/Land:20261214T080000', 'DURATION:P999999999D'],
+    'all-day P999999999D': ['DTSTART;VALUE=DATE:20261214', 'DURATION:P999999999D'],
+    'giant digits': ['DTSTART:20261214T080000Z', `DURATION:P${'9'.repeat(400)}D`],
+    'timed P367D': ['DTSTART:20261214T080000Z', 'DURATION:P367D'],
+    'timed PT8785H': ['DTSTART:20261214T080000Z', 'DURATION:PT8785H'],
+    'timed bound + 1 s': ['DTSTART:20261214T080000Z', 'DURATION:P366DT1S'],
+    'all-day P367D': ['DTSTART;VALUE=DATE:20261214', 'DURATION:P367D'],
+    'all-day DTEND + 367 d': ['DTSTART;VALUE=DATE:20261214', 'DTEND;VALUE=DATE:20271216'],
+    'timed DTEND 9999': ['DTSTART:20261214T080000Z', 'DTEND:99991231T235959Z'],
+    'zoned DTEND 9999': ['DTSTART;TZID=Europe/Zurich:20261214T080000', 'DTEND;TZID=Europe/Zurich:99991231T235959'],
+    'floating DTEND 9999': ['DTSTART:20261214T080000', 'DTEND:99991231T235959'],
+    'all-day DTEND 9999': ['DTSTART;VALUE=DATE:20261214', 'DTEND;VALUE=DATE:99991231'],
+    'zero': ['DTSTART:20261214T080000Z', 'DURATION:PT0S'],
+    'negative': ['DTSTART:20261214T080000Z', 'DURATION:-PT1H'],
+    'end before start': ['DTSTART:20261214T080000Z', 'DTEND:20261214T070000Z'],
+  };
+  for (const [name, lines] of Object.entries(cases)) {
+    let p;
+    assert.doesNotThrow(() => { p = parseIcs(cal(...ev('x', ...lines, 'SUMMARY:x'), ...NORMAL), { zone: 'Europe/Zurich' }); }, name);
+    const x = p.events.find((e) => e.title === 'x');
+    assert.equal(x?.date, '2026-12-14', name);
+    assert.deepEqual([x.end_date, x.duration_minutes], [undefined, undefined], name);
+    assert.deepEqual(p.events.find((e) => e.title === 'normal'), { date: '2026-12-15', time: '09:00', timing: 'utc', time_note: undefined, duration_minutes: 60,
+      title: 'normal', description: undefined, status: undefined, recurrence: undefined }, name);
+    assert.doesNotThrow(() => selectPlanned(p, { start: TODAY, end: '2026-12-20', today: TODAY }), name);
+  }
+});
+
+test('(r4-A) an end exactly at the bound is kept', () => {
+  const end = (...lines) => { const e = one(cal(...ev('x', ...lines)), 'UTC'); return [e.end_date, e.duration_minutes]; };
+  assert.deepEqual(end('DTSTART:20261214T080000Z', 'DURATION:P366D'), ['2027-12-15', BOUND_MIN]);
+  assert.deepEqual(end('DTSTART:20261214T080000Z', 'DURATION:PT8784H'), ['2027-12-15', BOUND_MIN]);
+  assert.deepEqual(end('DTSTART:20261214T080000Z', 'DTEND:20271215T080000Z'), ['2027-12-15', BOUND_MIN]);
+  assert.deepEqual(end('DTSTART;VALUE=DATE:20261214', 'DURATION:P366D'), ['2027-12-14', undefined]);
+  assert.deepEqual(end('DTSTART;VALUE=DATE:20261214', 'DTEND;VALUE=DATE:20271215'), ['2027-12-14', undefined]); // exclusive end, 366 days
+});
+
+// Deterministic fuzz: valid DURATION and DTEND forms with extreme numbers, every timing kind.
+test('(r4-A) fuzz: valid but extreme DURATION and DTEND never throw and never exceed the bound', () => {
+  let seed = 42;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  const pickOne = (a) => a[Math.floor(rnd() * a.length)];
+  const num = () => pickOne(['0', '1', '7', '59', '366', '367', '8784', '8785', '99999', '999999999', '9'.repeat(20), '9'.repeat(400)]);
+  const year = () => String(pickOne([1, 1000, 1969, 1970, 2026, 2027, 9998, 9999, 1 + Math.floor(rnd() * 9999)])).padStart(4, '0');
+  const stamp = () => `${year()}${pickOne(['0101', '0228', '1231', '1215'])}`;
+  const time = () => `T${pickOne(['000000', '080000', '235959'])}`;
+  const starts = [() => `DTSTART:${stamp()}${time()}Z`, () => `DTSTART:${stamp()}${time()}`, () => `DTSTART;TZID=Europe/Zurich:${stamp()}${time()}`,
+    () => `DTSTART;TZID=America/New_York:${stamp()}${time()}`, () => `DTSTART;TZID=Nowhere/Land:${stamp()}${time()}`, () => `DTSTART;VALUE=DATE:${stamp()}`];
+  const ends = [() => `DURATION:P${num()}D`, () => `DURATION:P${num()}W`, () => `DURATION:PT${num()}H${num()}M${num()}S`, () => `DURATION:P${num()}DT${num()}H`,
+    () => `DURATION:+PT${num()}S`, () => `DURATION:-P${num()}D`, () => `DTEND:${stamp()}${time()}Z`, () => `DTEND:${stamp()}${time()}`,
+    () => `DTEND;TZID=Europe/Zurich:${stamp()}${time()}`, () => `DTEND;TZID=Nowhere/Land:${stamp()}${time()}`, () => `DTEND;VALUE=DATE:${stamp()}`];
+  for (let i = 0; i < 3000; i++) {
+    const lines = [pickOne(starts)(), pickOne(ends)()];
+    let p;
+    assert.doesNotThrow(() => { p = parseIcs(cal(...ev('x', ...lines)), { zone: pickOne(['UTC', 'Europe/Zurich', 'Pacific/Kiritimati', 'Pacific/Pago_Pago']) }); }, lines.join(' '));
+    for (const e of p.events) {
+      assert.ok(e.duration_minutes === undefined || (e.duration_minutes > 0 && e.duration_minutes <= BOUND_MIN), lines.join(' '));
+      assert.ok(e.end_date === undefined || e.end_date > e.date, lines.join(' '));
+      assert.doesNotThrow(() => JSON.stringify(selectPlanned(p, { start: e.date, end: e.end_date ?? e.date, today: TODAY })), lines.join(' '));
+    }
+  }
+});
+
+// B: the true local date can differ from the written one by the user's offset minus the feed zone's: +14 - (-12) = 26 hours.
+test('(r4-B) repros: unknown zones up to 26 hours away reach two calendar days', () => {
+  for (const [zone, dtstart, day] of [['Pacific/Kiritimati', 'DTSTART;TZID=UTC-11:20261214T233000', '2026-12-16'],
+    ['Pacific/Auckland', 'DTSTART;TZID=Dateline Standard Time:20261214T233000', '2026-12-16'],
+    ['Pacific/Pago_Pago', 'DTSTART;TZID=Line Islands Standard Time:20261216T003000', '2026-12-14']]) {
+    const r = selectPlanned(parseIcs(cal(...ev('u', dtstart)), { zone }), { start: day, end: day, today: TODAY });
+    assert.equal(r.meta.completeness, 'partial', zone);
+    assert.equal(r.meta.unknown_zone, 1, zone);
+    assert.match(r.meta.warnings.join(' '), /time zone/i, zone);
+  }
+});
+
+test('(r4-B) an empty TZID is unreadable, not floating', () => {
+  for (const dtstart of ['DTSTART;TZID="":20261214T233000', 'DTSTART;TZID=:20261214T233000']) {
+    assert.deepEqual(pick(one(cal(...ev('u', dtstart)), 'Europe/Zurich')), { date: '2026-12-14', time: '23:30', timing: 'unknown_zone' }, dtstart);
+  }
+});
+
+// D: small hardening.
+const CANCEL_FEED = ['BEGIN:VCALENDAR', 'METHOD:CANCEL', ...ev('a', 'DTSTART:20261215', 'SUMMARY:Gone'), 'END:VCALENDAR'].join('\r\n');
+test('(r4-D) leading byte order marks are ignored, directly and through the fetch path', async () => {
+  for (const bom of ['\uFEFF', '\uFEFF\uFEFF']) {
+    const p = parseIcs(bom + CANCEL_FEED, { zone: 'UTC' });
+    assert.deepEqual([p.events.length, p.stats.cancelled, p.complete], [0, 1, true], JSON.stringify(bom));
+  }
+  const bytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]), Buffer.from(CANCEL_FEED)]);
+  await withFakeFetch((u) => (u.host === 'feed.example' ? new Response(bytes) : null), async () => {
+    const p = parseIcs(await fetchCalendarText(`${FEED}/bom`), { zone: 'UTC' });
+    assert.deepEqual([p.events.length, p.stats.cancelled], [0, 1]);
+  });
+});
+
+test('(r4-D) a whitespace-only UID counts as no UID everywhere', () => {
+  const raw = (...l) => ['BEGIN:VEVENT', ...l, 'END:VEVENT'];
+  const p = parseIcs(cal(...raw('UID: ', 'DTSTART:20261215T060000Z', 'RRULE:FREQ=WEEKLY', 'SUMMARY:series'), ...raw('UID:  ', 'RECURRENCE-ID:20261215T060000Z', 'DTSTART:20261216T060000Z', 'SUMMARY:other')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['series', 'other']);
+  assert.equal(p.stats.revisions, 0);
+});
+
+test('(r4-D) control characters are refused in a link; any *.localhost is loopback', () => {
+  for (const c of ['\x00', '\x01', '\x1b', '\x1f', '\x7f']) assert.equal(validateCalendarLink(`https://www.trainingpeaks.com/ical/a${c}b.ics`).problem, 'not_a_link', JSON.stringify(c));
+  for (const h of ['foo_bar.localhost', 'FOO_BAR.LOCALHOST.', 'a-b.c_d.localhost']) assert.equal(validateCalendarLink(`https://${h}/a.ics`).problem, 'loopback', h);
+});
+
+test('(r4-D) address rule: full IPv6 groups, NAT64, IPv4-translated, site-local, 198.18/15, multicast and broadcast', () => {
+  for (const h of ['[64:ff9b::a00:1]', '[64:ff9b::c0a8:1]', '[::ffff:0:a00:1]', '[fec0::1]', '[feff::1]', '[ff02::1]', '[::]', '198.18.0.1', '198.19.255.255',
+    '224.0.0.1', '239.255.255.250', '240.0.0.1', '255.255.255.255']) {
+    assert.equal(validateCalendarLink(`https://${h}/a.ics`).problem, 'private', h);
+  }
+  assert.equal(validateCalendarLink('https://[::ffff:0:7f00:1]/a.ics').problem, 'loopback');
+  assert.equal(validateCalendarLink('https://[64:ff9b::7f00:1]/a.ics').problem, 'loopback');
+  for (const h of ['[fc::1]', '[fd::1]', '[fe8::1]', '[2001:db8::1]', '[64:ff9b::808:808]', '[64:ff9c::a00:1]', '198.17.255.255', '198.20.0.1', '223.255.255.254']) {
+    assert.equal(validateCalendarLink(`https://${h}/a.ics`).ok, true, h);
+  }
+});
+
+test('(r4-A) a start that lands after 9999-12-31 locally is skipped, not given a malformed date', () => {
+  const p = parseIcs(cal(...ev('x', 'DTSTART:99991231T235959Z', 'SUMMARY:x'), ...NORMAL), { zone: 'Pacific/Kiritimati' });
+  assert.deepEqual(p.events.map((e) => e.title), ['normal']);
+  assert.equal(p.stats.skipped, 1);
+  for (const e of p.events) assert.match(e.date, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test('(r4-A) an end after 9999-12-31 is not a reliable end, even within 366 days', () => {
+  for (const lines of [['DTSTART:99991231T120000Z', 'DURATION:P1D'], ['DTSTART:99991231T120000', 'DURATION:PT13H'], ['DTSTART;VALUE=DATE:99991215', 'DURATION:P59D']]) {
+    const e = one(cal(...ev('x', ...lines)), 'UTC');
+    assert.deepEqual([e.date.slice(0, 4), e.end_date, e.duration_minutes], ['9999', undefined, undefined], lines.join(' '));
+  }
 });

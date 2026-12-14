@@ -39,20 +39,35 @@ const FETCH_PROBLEMS = {
 const fail = (reason) => Object.assign(new UserError(FETCH_PROBLEMS[reason]), { reason });
 
 // Rule, for the typed link and every redirect hop alike: loopback is refused unless the synthetic-test opt-in is set, and
-// private, link-local, shared (CGNAT) and 0.x literal addresses are always refused. Only literal addresses are checked:
-// a name that resolves to a private address is out of scope (no DNS lookup here). WHATWG URL already turns 0x7f.1,
-// 2130706433 and [::ffff:127.0.0.1] into canonical forms.
+// private, link-local, site-local, shared (CGNAT), benchmarking, 0.x, multicast and reserved literal addresses are always
+// refused, also when written as IPv4-mapped, IPv4-compatible, IPv4-translated or NAT64 (64:ff9b::/96) IPv6. Only literal
+// addresses are checked: a name that resolves to a private address is out of scope (no DNS lookup here). WHATWG URL
+// already turns 0x7f.1, 2130706433 and [::ffff:127.0.0.1] into canonical forms.
+function v4Kind([a, b]) {
+  if (a === 127) return 'loopback';
+  if (a === 0 || a === 10 || a >= 224 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19))) return 'private';
+  return undefined;
+}
+// "[a:b::c]" (canonical, as URL serializes it) -> eight 16-bit groups, or null.
+function ipv6Groups(host) {
+  const s = host.slice(1, -1), [l, r] = s.split('::');
+  const part = (x) => (x ? x.split(':').map((g) => (/^[0-9a-f]{1,4}$/i.test(g) ? parseInt(g, 16) : NaN)) : []);
+  const g = s.includes('::') ? [...part(l), ...Array(Math.max(0, 8 - part(l).length - part(r).length)).fill(0), ...part(r)] : part(s);
+  return g.length === 8 && g.every(Number.isInteger) ? g : null;
+}
 function addressKind(host) {
-  if (/^(([a-z0-9-]+\.)*localhost\.?|\[::1?\])$/i.test(host)) return 'loopback';
-  const m = /^\[::(ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i.exec(host); // IPv4-mapped or IPv4-compatible IPv6
-  const v4 = m ? [parseInt(m[2], 16) >> 8, parseInt(m[2], 16) & 255, parseInt(m[3], 16) >> 8] : /^\d+\.\d+\.\d+\.\d+$/.test(host) ? host.split('.').map(Number) : null;
-  if (v4) {
-    const [a, b] = v4;
-    if (a === 127) return 'loopback';
-    if (a === 0 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)) return 'private';
-    return undefined;
+  if (/(^|\.)localhost\.?$/i.test(host)) return 'loopback';
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return v4Kind(host.split('.').map(Number));
+  if (!host.startsWith('[')) return undefined;
+  const g = ipv6Groups(host);
+  if (!g) return 'private'; // an IPv6 literal we cannot read is not followed
+  const zero = (i, j) => g.slice(i, j).every((x) => x === 0);
+  if (zero(0, 7) && g[7] <= 1) return g[7] ? 'loopback' : 'private'; // ::1 and ::
+  if ((zero(0, 5) && (g[5] === 0xffff || g[5] === 0)) || (zero(0, 4) && g[4] === 0xffff && g[5] === 0) || (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6))) {
+    return v4Kind([g[6] >> 8, g[6] & 255]); // IPv4-mapped, -compatible, -translated, NAT64
   }
-  if (/^\[(f[cd]|fe[89ab])[0-9a-f]*:/i.test(host)) return 'private'; // fc00::/7 unique local, fe80::/10 link-local
+  if ((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0 || (g[0] & 0xff00) === 0xff00) return 'private'; // fc00::/7, fe80::/10, fec0::/10, ff00::/8
   return undefined;
 }
 
@@ -63,7 +78,7 @@ export function validateCalendarLink(raw, { allowLoopback = false } = {}) {
   const v = (raw ?? '').trim();
   if (!v || v.includes('${')) return no('unset'); // Claude Desktop passes an unset setting as literal "${...}"
   if (v.length > MAX_LINK) return no('too_long');
-  if (/\s/.test(v)) return no('not_a_link');
+  if (/[\s\x00-\x1f\x7f]/.test(v)) return no('not_a_link'); // whitespace and control characters: a bad paste
   let u;
   try {
     u = new URL(v.replace(/^webcals?:\/\//i, 'https://'));
@@ -203,7 +218,7 @@ function resolve(t, zone, fixedZones) {
   if (!t.hasTime) return { date: t.day, timing: 'all_day' };
   const at = (ms, extra) => ({ ...show(wallIn(ms, zone)), timing: t.utc ? 'utc' : 'zoned', ms, ...extra });
   if (t.utc) return at(t.wallMs);
-  if (!t.tzid) return { ...show(t.wallMs), timing: 'floating', wall: t.wallMs };
+  if (t.tzid === undefined) return { ...show(t.wallMs), timing: 'floating', wall: t.wallMs }; // TZID="" is a zone we cannot read, below
   const iana = ianaZone(t.tzid); // a known name beats a feed's VTIMEZONE, which may list only one of its offsets
   if (iana) {
     const { ms, time_note } = wallToInstant(t.wallMs, iana);
@@ -220,12 +235,17 @@ function durationMs(v) {
   return m ? ((((+(m[1] ?? 0) * 7 + +(m[2] ?? 0)) * 24 + +(m[3] ?? 0)) * 60 + +(m[4] ?? 0)) * 60 + +(m[5] ?? 0)) * 1000 : NaN;
 }
 
+// Rule for DTEND and DURATION alike: an end that is not finite, more than 366 days after the start, or after 9999-12-31 is
+// not a reliable end, so the entry keeps only its start (no end_date, no duration). This keeps every date calculation in range.
+const MAX_SPAN_MS = 366 * DAY_MS;
 function addEnd(out, ev, start, zone, fixedZones) {
   const dur = ev.DURATION ? durationMs(ev.DURATION.value) : NaN;
   if (start.timing === 'all_day') {
     const end = ev.DTEND ? icsTime(ev.DTEND) : null;
-    const last = end && !end.hasTime ? shiftDate(end.day, -1) : dur >= 2 * DAY_MS ? shiftDate(start.date, Math.floor(dur / DAY_MS) - 1) : undefined;
-    if (last > start.date) out.end_date = last; // DTEND of an all-day event is exclusive
+    const span = end && !end.hasTime ? end.wallMs - Date.parse(`${start.date}T00:00:00Z`) : dur; // DTEND of an all-day event is exclusive
+    const days = Math.floor(span / DAY_MS);
+    const last = span > 0 && span <= MAX_SPAN_MS && days >= 2 ? shiftDate(start.date, days - 1) : '';
+    if (/^\d{4}-/.test(last)) out.end_date = last;
     return;
   }
   let diff = dur;
@@ -235,10 +255,11 @@ function addEnd(out, ev, start, zone, fixedZones) {
     if (start.ms !== undefined && e.ms !== undefined) diff = e.ms - start.ms;
     else if (start.wall !== undefined && e.wall !== undefined && start.tzid === e.tzid) diff = e.wall - start.wall;
   }
-  if (!(diff > 0)) return;
-  out.duration_minutes = Math.round(diff / 60_000);
+  if (!(diff > 0 && diff <= MAX_SPAN_MS)) return;
   // The local day of the last moment (an end at midnight does not reach the next day), so ranges overlap like all-day spans.
   const last = show(start.ms !== undefined ? wallIn(start.ms + diff - 1, zone) : start.wall + diff - 1).date;
+  if (!/^\d{4}-/.test(last)) return; // past year 9999
+  out.duration_minutes = Math.max(1, Math.round(diff / 60_000)); // a positive duration never reads as 0
   if (last > out.date) out.end_date = last;
 }
 
@@ -247,7 +268,7 @@ export function parseIcs(text, { zone = localZone() } = {}) {
   const stats = { skipped: 0, cancelled: 0, revisions: 0, unknown_zone: 0, recurrence_not_expanded: 0 };
   const raw = [], fixedZones = new Map(), stack = [];
   let ev = null, tz = null, truncated = 0, ended = false, cancelAll = false;
-  for (const line of String(text).replace(/\r\n?/g, '\n').replace(/\n[ \t]/g, '').split('\n')) { // unfold first
+  for (const line of String(text).replace(/^\uFEFF+/, '').replace(/\r\n?/g, '\n').replace(/\n[ \t]/g, '').split('\n')) { // unfold first
     const p = prop(line);
     if (!p) continue;
     if (p.name === 'BEGIN') {
@@ -287,9 +308,10 @@ export function parseIcs(text, { zone = localZone() } = {}) {
 
   // Revisions of one entry share UID (and RECURRENCE-ID): the highest SEQUENCE wins, then the newest stamp, then the later one.
   const byKey = new Map();
+  const uidOf = (e) => e.UID?.value.trim() || undefined; // a blank UID is no UID, everywhere below
   const rank = (e) => [Number.parseInt(e.SEQUENCE?.value, 10) || 0, (e['LAST-MODIFIED'] ?? e.DTSTAMP)?.value.trim() ?? ''];
   for (const e of raw) {
-    const uid = e.UID?.value.trim();
+    const uid = uidOf(e);
     const key = uid ? `${uid}\u0000${e['RECURRENCE-ID']?.value.trim() ?? ''}` : `\u0001${e._i}`;
     const old = byKey.get(key);
     if (old) {
@@ -301,19 +323,20 @@ export function parseIcs(text, { zone = localZone() } = {}) {
   }
   const entries = [...byKey.values()];
   // shortcut: an override or EXDATE matches the first occurrence by its literal value; equal instants written differently are missed.
-  const replaced = new Set(entries.filter((e) => e['RECURRENCE-ID'] && e.UID).map((e) => `${e.UID.value.trim()}\u0000${e['RECURRENCE-ID'].value.trim()}`));
+  const replaced = new Set(entries.filter((e) => e['RECURRENCE-ID'] && uidOf(e)).map((e) => `${uidOf(e)}\u0000${e['RECURRENCE-ID'].value.trim()}`));
 
   const events = [], cancelledDates = [], series = [];
   for (const e of entries) {
     const t = icsTime(e.DTSTART);
     if (!t) { stats.skipped++; continue; }
     const start = resolve(t, zone, fixedZones);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(start.date)) { stats.skipped++; continue; } // local date past year 9999
     // A cancelling revision of a moved entry is counted on its revised (new) date, the only one the winning revision carries.
     if (cancelAll || e.STATUS?.value.trim().toUpperCase() === 'CANCELLED') { stats.cancelled++; cancelledDates.push(start.date); continue; }
     const repeats = !!(e.RRULE || e.RDATE);
     if (repeats) stats.recurrence_not_expanded++, series.push(start.date); // counted even when its first date is replaced or excluded below
     const first = e.DTSTART.value.trim();
-    if (repeats && ((e.UID && replaced.has(`${e.UID.value.trim()}\u0000${first}`)) || e.EXDATE?.includes(first))) continue; // shown by its override, or excluded
+    if (repeats && ((uidOf(e) && replaced.has(`${uidOf(e)}\u0000${first}`)) || e.EXDATE?.includes(first))) continue; // shown by its override, or excluded
     const out = { date: start.date, time: start.time, timing: start.timing, time_note: start.time_note };
     if (start.timing === 'unknown_zone') stats.unknown_zone++;
     addEnd(out, e, start, zone, fixedZones);
@@ -323,7 +346,7 @@ export function parseIcs(text, { zone = localZone() } = {}) {
       status: e.STATUS && e.STATUS.value.trim().toUpperCase() !== 'CONFIRMED' ? e.STATUS.value.trim().toLowerCase() : undefined,
       recurrence: repeats ? 'not_expanded' : e['RECURRENCE-ID'] ? 'moved_occurrence' : undefined,
     });
-    events.push([`${out.date} ${out.time ?? ''}\u0000${out.title ?? ''}\u0000${e.UID?.value ?? ''}\u0000${String(e._i).padStart(9, '0')}`, out]);
+    events.push([`${out.date} ${out.time ?? ''}\u0000${out.title ?? ''}\u0000${uidOf(e) ?? ''}\u0000${String(e._i).padStart(9, '0')}`, out]);
   }
   events.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); // stable for paging by offset
   const complete = ended && !truncated;
@@ -336,7 +359,7 @@ function warnings({ stats, complete }, unknown, repeating) {
   return [
     !complete && 'The calendar feed looked incomplete (cut off), so some entries may be missing. Try again later.',
     stats.skipped && `${stats.skipped} calendar entries could not be read and were left out.`,
-    unknown && `${unknown} entries use a time zone this extension cannot read; their times are shown as written in the feed and may really fall a day earlier or later.`,
+    unknown && `${unknown} entries use a time zone this extension cannot read; their times are shown as written in the feed and may really fall up to two days earlier or later.`,
     repeating && `${repeating} repeating entries are not expanded: only first dates and moved dates are listed, so other repeats may be missing (a series that has already ended still counts here).`,
   ].filter(Boolean);
 }
@@ -354,9 +377,10 @@ export function selectPlanned(parsed, { start, end, today, offset = 0, retrieved
   // Repeats are never expanded (rule): any live series starting by `end` might repeat in range, even after UNTIL or COUNT
   // ends it (not evaluated), so such a reply is never 'empty' or 'complete'.
   const repeating = parsed.series.filter((d) => d <= end).length;
-  // Rule: a timed entry in an unreadable zone may really fall a day either side of its written dates, so any such entry
-  // written within one day of the range is counted and makes the reply 'partial', whether or not it is listed.
-  const unknown = parsed.events.filter((e) => e.timing === 'unknown_zone' && e.date <= shiftDate(end, 1) && (e.end_date ?? e.date) >= shiftDate(start, -1)).length;
+  // Rule: the true local date of a timed entry in an unreadable zone differs from its written date by the user's UTC offset
+  // minus the feed zone's. Real offsets span +14 to -12 hours, so up to 26 hours: two calendar days either way. Any such
+  // entry written within two days of the range is counted and makes the reply 'partial', whether or not it is listed.
+  const unknown = parsed.events.filter((e) => e.timing === 'unknown_zone' && e.date <= shiftDate(end, 2) && (e.end_date ?? e.date) >= shiftDate(start, -2)).length;
   const warn = [
     ...warnings(parsed, unknown, repeating),
     missing.length && `The TrainingPeaks calendar only covers about ${FEED_WINDOW.days_back} days back and ${FEED_WINDOW.days_ahead} days ahead (${win.start} to ${win.end}), so other dates are unknown, not free. For past workouts use tp_workouts.`,

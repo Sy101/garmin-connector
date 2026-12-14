@@ -4,7 +4,12 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { pathToFileURL } from 'node:url';
+import { resolve } from 'node:path';
 import { startMcp, killAll, data } from './mcp-client.js';
+
+// Every server started here loads the test network guard: only loopback hosts can be fetched.
+const GUARD = { NODE_OPTIONS: `--import=${pathToFileURL(resolve('test/no-network.js')).href}` };
 
 const ENTRY = 'trainingpeaks/server/index.mjs';
 const SECRET = 'feedKeyMarker123';
@@ -29,7 +34,7 @@ before(async () => {
 after(() => { killAll(); feed.closeAllConnections(); feed.close(); });
 
 const serve = (path, body, status = 200, headers = {}) => routes.set(path, (_, res) => res.writeHead(status, headers).end(body));
-const start = (path, env = {}) => startMcp(ENTRY, { TP_CALENDAR_LINK: base + path, TP_TEST_ALLOW_LOOPBACK_HTTP: '1', TZ: 'Europe/Zurich', TP_EXPORT_DIR: '${user_config.tp_export_folder}', ...env });
+const start = (path, env = {}) => startMcp(ENTRY, { ...GUARD, TP_CALENDAR_LINK: base + path, TP_TEST_ALLOW_LOOPBACK_HTTP: '1', TZ: 'Europe/Zurich', TP_EXPORT_DIR: '${user_config.tp_export_folder}', ...env });
 const meta = (r) => JSON.parse(r.content[0].text).meta;
 const noSecret = (r) => assert.ok(!JSON.stringify(r).includes(SECRET), 'the feed link must never appear in a result');
 
@@ -129,7 +134,7 @@ test('an oversized or stalled feed fails cleanly and the next call still works',
   routes.set('/stall', (_, res) => { res.writeHead(200); res.write('BEGIN:VCALENDAR\r\n'); }); // never ends
   serve('/fine', wrap());
   for (const [path, re] of [['/huge', /too large/i], ['/stall', /took too long|could not reach/i]]) {
-    const s = startMcp(ENTRY, { TP_CALENDAR_LINK: base + path, TP_TEST_ALLOW_LOOPBACK_HTTP: '1', TP_TEST_FEED_TIMEOUT_MS: '500', TZ: 'Europe/Zurich' });
+    const s = startMcp(ENTRY, { ...GUARD, TP_CALENDAR_LINK: base + path, TP_TEST_ALLOW_LOOPBACK_HTTP: '1', TP_TEST_FEED_TIMEOUT_MS: '500', TZ: 'Europe/Zurich' });
     const t0 = Date.now();
     const r = await s.call('tp_planned_workouts');
     assert.ok(r.isError, path);
@@ -179,5 +184,17 @@ test('(r3-4) the tool description promises only what the reply contains', async 
   assert.match(d, /title/i);
   assert.match(d, /description/i);
   assert.match(d, /duration/i);
+  s.stop();
+});
+
+test('(r4-A) an absurd duration does not break the reply; the other entries come back untouched', async () => {
+  const t = zurichToday();
+  serve('/huge-duration', wrap('BEGIN:VEVENT', 'UID:h', `DTSTART:${ics(t)}T080000Z`, 'DURATION:P999999999D', 'SUMMARY:huge', 'END:VEVENT',
+    'BEGIN:VEVENT', 'UID:f', `DTSTART:${ics(t)}T090000`, 'DURATION:PT99999999999999H', 'SUMMARY:floating', 'END:VEVENT',
+    'BEGIN:VEVENT', 'UID:n', `DTSTART:${ics(t)}T100000Z`, 'DURATION:PT45M', 'SUMMARY:normal', 'END:VEVENT'));
+  const s = start('/huge-duration');
+  const r = await s.call('tp_planned_workouts', { start_date: t, end_date: t });
+  assert.ok(!r.isError, r.content[0].text);
+  assert.deepEqual(data(r).map((w) => [w.title, w.duration_minutes]).sort(), [['floating', undefined], ['huge', undefined], ['normal', 45]]);
   s.stop();
 });
