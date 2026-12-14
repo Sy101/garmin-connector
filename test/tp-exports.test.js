@@ -937,3 +937,75 @@ test('reconcile: dispute and source lists are capped, with full counts', () => {
   assert.equal(d.versions.length, 12);
   assert.ok(d.versions.every((x) => x.snapshots.length <= 8 && x.snapshot_count === 1));
 });
+
+// ---------- round 5 ----------
+
+test('status: files left unread make the result partial even when the read tables hold no rows', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-old.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-40), '40')]) }), 40);
+    for (let i = 0; i < 32; i++) await put(dir, `WorkoutExport-h${i}.zip`, zip({ 'workouts.csv': workoutsCsv([], [...W_COLS, `Extra${i}`]) }), i / 10);
+    const v = await merged(dir).read('workouts');
+    assert.equal(v.snapshots.length, 32);
+    assert.equal(v.skipped.snapshot_limit, 1);
+    assert.equal(v.status, 'partial');
+    assert.equal(v.action, 'remove_older_exports');
+    assert.equal(v.unread_files, 1);
+  } finally { await cleanup(); }
+});
+
+test('status: a skipped file beside a table without rows is partial, not empty', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    await put(dir, 'WorkoutExport-h.zip', zip({ 'workouts.csv': workoutsCsv([]) }));
+    await put(dir, 'WorkoutExport-bad.zip', 'not a zip');
+    const v = await store(dir).read('workouts');
+    assert.equal(v.skipped.corrupt, 1);
+    assert.equal(v.status, 'partial');
+  } finally { await cleanup(); }
+});
+
+test('changes: files pushed out by a limit are unread, not removed', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    for (let i = 0; i < 33; i++) await put(dir, `WorkoutExport-${i}.zip`, zip({ 'workouts.csv': workoutsCsv([done(D(-1 - i), '40')]) }), 33 - i);
+    const s = merged(dir);
+    const a = await s.read('workouts');
+    assert.deepEqual([a.unread_files, a.changes.unread], [1, 1]);
+    await put(dir, 'WorkoutExport-new.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-1), '40'), done(D(-50), '40')]) }), 0);
+    const b = await s.read('workouts');
+    assert.equal(b.changes.added, 1);
+    assert.equal(b.changes.removed, 0, 'every file is still on disk');
+    assert.equal(b.changes.unread, 2);
+    assert.equal(b.action, 'remove_older_exports');
+    assert.equal(b.unread_files, 2);
+  } finally { await cleanup(); }
+});
+
+// A file locked by a sync or antivirus program (Windows: opened without sharing; POSIX: no read permission).
+// Returns a release function. On Windows the lock is held by our own child, released by closing its stdin.
+async function lock(path) {
+  if (process.platform !== 'win32') { await chmod(path, 0o000); return () => chmod(path, 0o644); }
+  const { spawn } = await import('node:child_process');
+  const ps = "$f=[IO.File]::Open($env:LOCK_PATH,'Open','Read','None'); 'locked'; [void][Console]::In.ReadLine(); $f.Close()";
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { env: { ...process.env, LOCK_PATH: path }, stdio: ['pipe', 'pipe', 'inherit'] });
+  await new Promise((ok, fail) => { child.stdout.on('data', (d) => /locked/.test(d) && ok()); child.on('exit', (c) => fail(new Error(`lock helper exited ${c}`))); });
+  return () => new Promise((ok) => { child.removeAllListeners('exit'); child.on('exit', ok); child.stdin.end('\n'); });
+}
+
+test('cache: a locked file is reported unreadable, then read on the next call although its timestamps did not change', async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const path = await put(dir, 'WorkoutExport-a.zip', zip({ 'workouts.csv': workoutsCsv([done(D(-2), '40')]) }));
+    const s = store(dir);
+    const release = await lock(path);
+    let a;
+    try { a = await s.read('workouts'); } finally { await release(); }
+    if (!a.skipped.unreadable) return; // POSIX root ignores permissions: nothing to retry
+    assert.equal(a.status, 'partial');
+    const b = await s.read('workouts');
+    assert.equal(b.records.length, 1);
+    assert.equal(b.skipped.unreadable, undefined);
+    assert.equal(b.status, 'ok');
+  } finally { await cleanup(); }
+});
