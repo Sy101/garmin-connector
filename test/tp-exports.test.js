@@ -833,7 +833,9 @@ test('source ids: a moved workout disputes every date it carries, in either snap
   const v = reconcileExports('workouts', [{ id: 'a', table: tab(A), copies: 1, mtime: 1 }, { id: 'c', table: tab(C), copies: 1, mtime: 2 }], { today: TODAY, dedicatedFolder: true });
   assert.deepEqual(v.disputes.map((d) => d.dates), []);
   const v3 = reconcileExports('workouts', [{ id: 'b', table: tab(B), copies: 1, mtime: 1 }, { id: 'c', table: tab(C), copies: 1, mtime: 2 }], { today: TODAY, dedicatedFolder: true });
-  assert.deepEqual(v3.disputes.map((d) => [d.kind, d.dates]), [['presence', [D(-2)]]]);
+  // (B also spans C's D-3 workout and lacks it: a second, separate presence dispute by the T2 rule)
+  const w1 = v3.disputes.find((d) => d.dates.includes(D(-2)));
+  assert.deepEqual([w1.kind, w1.dates], ['presence', [D(-2)]]);
   // all three: C has no w-1 although it spans D-2, so it is a third version of the moved workout
   const all = reconcileExports('workouts', [{ id: 'a', table: tab(A), copies: 1, mtime: 1 }, { id: 'b', table: tab(B), copies: 1, mtime: 2 }, { id: 'c', table: tab(C), copies: 1, mtime: 3 }], { today: TODAY, dedicatedFolder: true });
   const moved = all.disputes.find((d) => d.dates.includes(D(-4)));

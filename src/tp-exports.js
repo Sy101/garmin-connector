@@ -43,41 +43,62 @@ const NUM = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 // RFC 4180 CSV. Rows whose field count differs from the header are rejected (counted), never shifted.
 // An unterminated quote means a partially written file: the whole table is refused.
+// Memory is bounded for any input: blank and separator-only lines are skipped without being stored, invalid
+// rows are only counted, a field longer than MAX_FIELD or a line wider than MAX_COLS makes that row invalid
+// without keeping its text, and non-blank lines past maxRows (+ header) stop the parse. Work is one pass.
+const MAX_FIELD = 2 ** 20; // characters; a long coach comment is a few KB
+const MAX_COLS = 512;
 export function parseCsvStrict(text, { maxRows = Infinity } = {}) {
-  const all = [];
-  let row = [], field = '', quoted = false, bad = false, i = 0, kept = 0;
-  if (text.charCodeAt(0) === 0xfeff) i = 1;
-  for (; i < text.length; i++) {
-    const c = text[i];
-    if (quoted) {
-      if (c !== '"') field += c;
-      else if (text[i + 1] === '"') (field += '"'), i++;
-      else {
-        quoted = false;
-        const n = text[i + 1];
-        if (n !== undefined && n !== ',' && n !== '\n' && n !== '\r') bad = true; // "abc"def
+  const fail = (error) => ({ headers: [], rows: [], invalidRows: 0, error });
+  const n = text.length, rows = [];
+  let i = text.charCodeAt(0) === 0xfeff ? 1 : 0, headers = null, invalidRows = 0, kept = 0;
+  const endOfField = (k) => { // next comma or line break from k
+    while (k < n) { const c = text.charCodeAt(k); if (c === 44 || c === 10 || c === 13) break; k++; }
+    return k;
+  };
+  while (i < n) {
+    const row = [];
+    let bad = false, blank = true, width = 0;
+    for (;;) {
+      let field = '';
+      if (text.charCodeAt(i) === 34) { // quoted
+        let long = false;
+        i++;
+        for (;;) {
+          const q = text.indexOf('"', i);
+          if (q < 0) return fail('unterminated_quote');
+          if (!long) field += text.slice(i, q);
+          if (text.charCodeAt(q + 1) === 34) { if (!long) field += '"'; i = q + 2; } else { i = q + 1; break; }
+          if (field.length > MAX_FIELD) (long = true), (field = 'x');
+        }
+        if (field.length > MAX_FIELD) (long = true), (field = 'x');
+        const e = endOfField(i);
+        if (e > i) bad = true; // "abc"def
+        i = e;
+        if (long) bad = true;
+      } else {
+        const e = endOfField(i);
+        if (e - i > MAX_FIELD) (bad = true), (field = 'x'); // a quote mid-field (5" stem) is just a character
+        else field = text.slice(i, e);
+        i = e;
       }
-    } else if (c === '"' && field === '') quoted = true;
-    else if (c === ',') row.push(field), (field = '');
-    else if (c === '\n' || c === '\r') {
-      if (c === '\r' && text[i + 1] === '\n') i++;
-      row.push(field);
-      if (row.some((x) => x !== '') && ++kept > maxRows + 1) return { headers: [], rows: [], invalidRows: 0, error: 'too_many_rows' }; // + header
-      all.push({ row, bad }), (row = []), (field = ''), (bad = false);
-    } else field += c; // a quote mid-field (5" stem) is just a character
+      if (field !== '') blank = false;
+      if (++width <= MAX_COLS) row.push(field);
+      if (i >= n) break;
+      const c = text.charCodeAt(i);
+      i += c === 13 && text.charCodeAt(i + 1) === 10 ? 2 : 1;
+      if (c !== 44) break; // line break
+    }
+    if (blank) continue; // blank or separator-only line: never stored or counted
+    if (++kept > maxRows + 1) return fail('too_many_rows'); // + header
+    if (width > MAX_COLS) bad = true;
+    if (!headers) {
+      if (bad || row.length < 2) return fail('no_header');
+      headers = row.map((h) => h.trim());
+    } else if (bad || row.length !== headers.length) invalidRows++;
+    else rows.push(row);
   }
-  if (quoted) return { headers: [], rows: [], invalidRows: 0, error: 'unterminated_quote' };
-  if (field || row.length) {
-    row.push(field), all.push({ row, bad });
-    if (row.some((x) => x !== '') && ++kept > maxRows + 1) return { headers: [], rows: [], invalidRows: 0, error: 'too_many_rows' };
-  }
-  const lines = all.filter((l) => l.row.some((x) => x !== ''));
-  if (!lines.length || lines[0].row.length < 2 || lines[0].bad) return { headers: [], rows: [], invalidRows: 0, error: 'no_header' };
-  const headers = lines[0].row.map((h) => h.trim());
-  const rows = [];
-  let invalidRows = 0;
-  for (const l of lines.slice(1)) (l.bad || l.row.length !== headers.length ? invalidRows++ : rows.push(l.row));
-  return { headers, rows, invalidRows };
+  return headers ? { headers, rows, invalidRows } : fail('no_header');
 }
 
 // ---------- dates ----------
@@ -87,7 +108,10 @@ const validDay = (y, m, d) => {
   return t.getUTCFullYear() === +y && t.getUTCMonth() === m - 1 && t.getUTCDate() === +d;
 };
 export const isDay = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && validDay(s.slice(0, 4), s.slice(5, 7), s.slice(8));
-const hhmm = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+const pad2 = (x) => String(x).padStart(2, '0');
+// Refusals for confirmations that cannot apply; bad caller input never throws.
+export const refuseAll = (c, reason = 'unknown_snapshot') =>
+  Array.isArray(c) ? c.map((x) => ({ snapshot: x?.snapshot, accepted: false, reason })) : c == null ? [] : [{ accepted: false, reason: 'invalid_confirmations' }];
 
 // ISO day, optionally with a time. No offset: a floating local time, kept as written.
 // With Z or an offset: an instant, placed on the local day of this process.
@@ -97,10 +121,12 @@ function parseWhen(v) {
   const date = `${m[1]}-${m[2]}-${m[3]}`;
   if (m[4] === undefined) return { date, time: null };
   if (+m[4] > 23 || +m[5] > 59 || +(m[6] ?? 0) > 59) return null;
-  if (!m[7]) return { date, time: `${m[4]}:${m[5]}` };
+  const secs = m[6] !== undefined; // seconds are kept when written, so two readings in one minute stay apart
+  if (!m[7]) return { date, time: `${m[4]}:${m[5]}${secs ? `:${m[6]}` : ''}` };
   const off = m[7].toUpperCase() === 'Z' ? 'Z' : `${m[7].slice(0, 3)}:${m[7].slice(-2)}`;
   const t = new Date(`${date}T${m[4]}:${m[5]}:${m[6] ?? '00'}${off}`);
-  return Number.isNaN(t.getTime()) ? null : { date: localDate(t), time: hhmm(t) };
+  if (Number.isNaN(t.getTime())) return null;
+  return { date: localDate(t), time: `${pad2(t.getHours())}:${pad2(t.getMinutes())}${secs ? `:${pad2(t.getSeconds())}` : ''}`, offset: true };
 }
 
 // ---------- schema ----------
@@ -116,7 +142,8 @@ const W_FIELDS = {
   athletecomments: ['athlete_comments'], coachcomments: ['coach_comments'], workoutid: ['source_id'],
 };
 const ZONE = /^(hr|pwr)zone([1-9]|10)minutes$/; // zones are numbered from 1; anything else is an unknown column
-const ATHLETE = new Set(['athlete', 'athletename', 'athleteid']);
+const ATHLETE_PRECEDENCE = ['athleteid', 'athletename', 'athlete']; // compared in this order, id first
+const ATHLETE = new Set(ATHLETE_PRECEDENCE);
 // Evidence a workout was done: a positive duration, distance, energy, heart rate or power. A score alone
 // (TSS, even 0) is an observed score of unknown completion; a zero alone is no evidence.
 const ACTUAL = ['hours', 'distance_m', 'hr_avg', 'power_avg', 'energy'];
@@ -134,7 +161,12 @@ export function parseExportTable(text, { today, maxRows = Infinity }) {
       : has('timestamp') && has('type') && has('value') ? 'metrics' : null;
   if (!kind) return { kind: null, reason: 'unrecognized', rows: [] };
   const issues = { invalid_rows: t.invalidRows, invalid_values: 0, ignored_columns: 0 };
-  const athletes = new Set();
+  const athletes = {}; // column -> { values: Set of hashes, blanks } ; values are never returned
+  const noteAthlete = (c, v) => {
+    const a = (athletes[c] ??= { values: new Set(), blanks: 0 });
+    v = v.trim();
+    v ? a.values.add(hash(v.toLowerCase())) : a.blanks++;
+  };
   const at = (c) => cols.indexOf(c);
   const num = (s) => {
     s = s.trim();
@@ -154,18 +186,21 @@ export function parseExportTable(text, { today, maxRows = Infinity }) {
       if (!when || !type || !value) { issues.invalid_rows++; continue; }
       const n = NUM.test(value) ? Number(value) : NaN;
       rows.push({ date: when.date, time: when.time, type, value, number: Number.isFinite(n) ? n : null });
-      cols.forEach((c, i) => ATHLETE.has(c) && r[i].trim() && athletes.add(hash(r[i].trim().toLowerCase())));
+      cols.forEach((c, i) => ATHLETE.has(c) && noteAthlete(c, r[i]));
     }
   } else {
     const map = cols.map((c) => (W_FIELDS[c] ? W_FIELDS[c] : ZONE.test(c) ? ['zone'] : c === 'workoutday' || ATHLETE.has(c) ? null : (issues.ignored_columns++, null)));
     for (const r of t.rows) {
       const day = r[at('workoutday')].trim();
-      if (!parseWhen(day)) { issues.invalid_rows++; continue; } // validates any time part too
+      // WorkoutDay is the calendar day the workout belongs to. A Z or offset makes that day ambiguous
+      // (converting would move workouts by this machine's zone), so such a row is rejected and counted.
+      const when = parseWhen(day);
+      if (!when || when.offset) { issues.invalid_rows++; continue; }
       const o = { date: day.slice(0, 10), title: '', type: '', status: 'unknown', tss: null }; // a calendar day, taken as written
       let hr = [], pwr = [];
       cols.forEach((c, i) => {
         const f = map[i];
-        if (ATHLETE.has(c) && r[i].trim()) athletes.add(hash(r[i].trim().toLowerCase()));
+        if (ATHLETE.has(c)) noteAthlete(c, r[i]);
         if (!f) return;
         if (f[0] === 'zone') {
           const z = ZONE.exec(c), v = num(r[i]);
@@ -174,14 +209,15 @@ export function parseExportTable(text, { today, maxRows = Infinity }) {
         }
         if (!f[1]) return void (o[f[0]] = r[i].trim());
         const v = num(r[i]);
-        if (v === undefined && f[0] === 'tss') o.tss_invalid = true; // a completed session whose score is unknown
+        if (v === undefined && f[0] === 'tss') o.tss_invalid = true; // a score was written but is unusable
+        if (v === undefined && ACTUAL.includes(f[0])) o.invalid_evidence = true; // completion evidence is unusable
         o[f[0]] = v ?? null;
       });
       if (hr.length) o.hr_zone_minutes = Array.from(hr, (x) => x ?? null);
       if (pwr.length) o.power_zone_minutes = Array.from(pwr, (x) => x ?? null);
       const did = ACTUAL.some((k) => o[k] > 0);
       if (did) o.status = o.date > today ? 'unknown' : 'completed'; // a "completed" future day is not trusted
-      else if (o.tss == null && !o.tss_invalid && PLANNED.some((k) => o[k])) o.status = 'planned';
+      else if (o.tss == null && !o.tss_invalid && !o.invalid_evidence && PLANNED.some((k) => o[k])) o.status = 'planned';
       for (const k of Object.keys(o)) if (o[k] === '' || (o[k] === null && k !== 'tss')) delete o[k];
       o.title ??= '', o.type ??= '';
       rows.push(o);
@@ -189,7 +225,9 @@ export function parseExportTable(text, { today, maxRows = Infinity }) {
   }
   const ids = rows.map((r) => r.source_id);
   const idReliable = kind === 'workouts' && rows.length > 0 && ids.every(Boolean) && new Set(ids).size === ids.length;
-  return { kind, rows, issues, complete: issues.invalid_rows === 0, athletes, idReliable };
+  // Any invalid row or value makes the table incomplete: its read is partial and it cannot be confirmed.
+  const complete = issues.invalid_rows === 0 && issues.invalid_values === 0;
+  return { kind, rows, issues, complete, athletes, idReliable };
 }
 
 const hash = (s) => createHash('sha256').update(s).digest('hex');
@@ -213,7 +251,8 @@ function union(list) {
 }
 
 // snapshots: [{ id, table, copies, mtime }]. Pure: same input, same output.
-export function reconcileExports(kind, snapshots, { today, confirmations = [], dedicatedFolder = false } = {}) {
+// folderComplete: false when another candidate of this kind was skipped or a limit was hit (confirmations are then refused).
+export function reconcileExports(kind, snapshots, { today, confirmations = [], dedicatedFolder = false, folderComplete = true } = {}) {
   const snaps = [...snapshots].sort((a, b) => a.id.localeCompare(b.id)).map((s) => {
     const spans = new Map();
     let doneFirst, doneLast, first, last;
@@ -238,11 +277,19 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
 
   // Athlete boundary. Content similarity is never proof: only a shared athlete id or the user's folder choice.
   let identity;
-  const athletes = new Set(snaps.flatMap((s) => [...s.table.athletes]));
-  if (snaps.some((s) => s.table.athletes.size > 1)) identity = { status: 'conflict', reason: 'multi_athlete_file' };
-  else if (athletes.size > 1) identity = { status: 'conflict', reason: 'athlete_ids_differ' };
+  const pairs = [];
+  for (let i = 0; i < snaps.length; i++)
+    for (let j = i + 1; j < snaps.length; j++) {
+      const a = snaps[i].table.athletes, b = snaps[j].table.athletes;
+      const c = ATHLETE_PRECEDENCE.find((k) => a[k]?.values.size && b[k]?.values.size);
+      if (!c) pairs.push('unproven');
+      else if ([...a[c].values][0] !== [...b[c].values][0]) pairs.push('differ');
+      else pairs.push(a[c].blanks || b[c].blanks ? 'unproven' : 'same'); // a column filled on some rows only is no proof
+    }
+  if (snaps.some((s) => Object.values(s.table.athletes).some((a) => a.values.size > 1))) identity = { status: 'conflict', reason: 'multi_athlete_file' };
+  else if (pairs.includes('differ')) identity = { status: 'conflict', reason: 'athlete_ids_differ' };
   else if (snaps.length <= 1) identity = { status: 'single', basis: 'one_snapshot' };
-  else if (snaps.every((s) => s.table.athletes.size === 1)) identity = { status: 'single', basis: 'athlete_id' };
+  else if (pairs.every((p) => p === 'same')) identity = { status: 'single', basis: 'athlete_id' };
   else if (dedicatedFolder) identity = { status: 'single', basis: 'dedicated_folder' };
   else identity = { status: 'ambiguous', reason: 'no_common_athlete_id' };
   const listing = snaps.map((s) => ({
@@ -255,15 +302,18 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
   // Coverage confirmation: one Workout Summary, the only snapshot present, exact content. It adds evidence
   // that rest days inside the window are real; it never settles differences between files.
   const reliable = [];
-  const confirmationResults = confirmations.map((c) => {
+  const confirmationResults = !Array.isArray(confirmations) ? refuseAll(confirmations) : confirmations.map((c) => {
     const s = snaps.find((x) => x.id === c?.snapshot);
     const reason = !s ? 'unknown_snapshot'
       : kind !== 'workouts' ? 'not_workout_summary'
+      : !folderComplete ? 'folder_incomplete'
       : snaps.length !== 1 ? 'multiple_snapshots'
       : identity.status !== 'single' ? 'ambiguous_identity'
       : !s.table.complete ? 'incomplete_file'
       : !isDay(c.start) || !isDay(c.end) || c.start > c.end || c.start > today ? 'invalid_dates'
-      : s.table.rows.some((r) => r.status !== 'planned' && (r.date < c.start || r.date > c.end)) ? 'contradicts_content' // later plans are fine
+      // Rows after today never contradict (the TSS column may hold planned scores: unverified); past
+      // non-planned rows outside the window do.
+      : s.table.rows.some((r) => r.date <= today && r.status !== 'planned' && (r.date < c.start || r.date > c.end)) ? 'contradicts_content'
       : reliable.length ? 'duplicate' : null;
     if (!reason) reliable.push({ start: c.start, end: c.end < today ? c.end : today }); // never claims the future
     return { snapshot: c?.snapshot, accepted: !reason, ...(reason ? { reason } : {}) };
@@ -286,11 +336,13 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
   const records = [], disputes = [];
   const stats = { merged: 0, disputed: 0 };
   for (const { r: sample, by } of groups.values()) {
-    const date = sample.date, sk = spanKeyOf(kind, sample);
-    const anyDone = [...by.values()].flat().some((r) => isDone(kind, r));
+    const sk = spanKeyOf(kind, sample);
+    const all = [...by.values()].flat();
+    const dates = [...new Set(all.map((r) => r.date))].sort(); // a workout matched by id may have moved
+    const anyDone = all.some((r) => isDone(kind, r));
     const knows = (s) => {
       const sp = s.spans.get(sk);
-      return !!sp && date >= sp.first && date <= ((anyDone ? sp.lastDone : sp.last) ?? '');
+      return !!sp && dates.some((d) => d >= sp.first && d <= ((anyDone ? sp.lastDone : sp.last) ?? ''));
     };
     const versions = new Map(); // sorted fingerprints -> { snapshots, rows }
     for (const s of snaps) {
@@ -308,7 +360,7 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
     }
     stats.disputed++;
     disputes.push({
-      date, ...(kind === 'metrics' ? { time: sample.time, type: sample.type } : { type: sample.type, title: sample.title }),
+      date: dates[0], dates, ...(kind === 'metrics' ? { time: sample.time, type: sample.type } : { type: sample.type, title: sample.title }),
       kind: vs.some((v) => !v.rows.length) ? 'presence' : 'values',
       affects_completed: kind === 'workouts' && anyDone,
       versions: vs.map((v) => ({ snapshots: v.snapshots, records: v.rows })),
@@ -319,7 +371,8 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
   disputes.sort(order);
 
   const span = (list) => (list.length ? { first: list[0].date, last: list.at(-1).date, count: list.length } : null);
-  const allDays = [...new Set([...records, ...disputes].map((r) => r.date))].sort();
+  const allDays = [...new Set([...records.map((r) => r.date), ...disputes.flatMap((d) => d.dates)])].sort();
+  const disputedRows = disputes.flatMap((d) => d.versions.flatMap((v) => v.records));
   const inferred = union(snaps.filter((s) => s.doneFirst).map((s) => ({ start: s.doneFirst, end: s.doneLast })));
   const known = union([...inferred, ...reliable]); // a gap is a day neither inferred nor confirmed
   const coverage = {
@@ -328,7 +381,7 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
     reliable,
     inferred,
     gaps: known.slice(1).map((w, i) => ({ start: shiftDate(known[i].end, 1), end: shiftDate(w.start, -1) })),
-    disputed_days: [...new Set(disputes.filter((d) => kind === 'metrics' || d.affects_completed).map((d) => d.date))].sort(),
+    disputed_days: [...new Set(disputes.filter((d) => kind === 'metrics' || d.affects_completed).flatMap((d) => d.dates))].sort(),
   };
   if (kind === 'workouts') {
     const done = records.filter((r) => r.status === 'completed');
@@ -341,6 +394,8 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
       observed_scores: { last: observedScores.at(-1)?.date ?? null, count: observedScores.length, days: [...new Set(observedScores.map((r) => r.date))] }, // TSS without completion evidence
       planned: { ...(span(planned) ?? { first: null, last: null, count: 0 }), after_today: planned.filter((r) => r.date > today).length },
       unknown: records.filter((r) => r.status === 'unknown').length,
+      // days holding a row whose completion evidence or score is unusable: never rest, never reliable
+      invalid_days: [...new Set([...records, ...disputedRows].filter((r) => r.invalid_evidence || r.tss_invalid).map((r) => r.date))].sort(),
       unscored_days: [...new Set(done.filter((r) => r.tss == null).map((r) => r.date))],
     });
   } else {
@@ -445,7 +500,10 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
     else if (!f.zip) texts = [buf.toString('utf8')];
     else {
       try {
-        const want = (n) => !n.startsWith('__MACOSX/') && n.split('/').length <= 2 && LOOSE_CSV.test(n.split('/').pop());
+        const want = (n) => { // one level at most, no absolute, parent, dot, empty, backslash or NUL segments
+          const seg = n.split('/');
+          return !/[\\\0]/.test(n) && seg.length <= 2 && seg[0] !== '__MACOSX' && !seg.some((x) => x === '' || x === '.' || x === '..') && LOOSE_CSV.test(seg.at(-1));
+        };
         texts = readZip(buf, { want, maxEntries: L.maxEntries, maxEntryBytes: L.maxEntryBytes, maxTotalBytes: L.maxArchiveBytes }).map((x) => x.data.toString('utf8'));
         if (!texts.length) entry.skips.push('unrecognized');
       } catch (e) {
@@ -468,7 +526,12 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
     const today = localDate(now());
     const base = { kind, today, records: [], disputes: [], snapshots: [], coverage: null, skipped: {}, limits_hit: [], warnings: [], confirmations: [] };
     const found = await discover(kind);
-    if (found.error) return { ...base, status: 'unavailable', reason: found.error };
+    if (found.error) {
+      for (const [p, e] of files) if (e.kind === kind) files.delete(p), (fileBytes -= e.cost); // folder gone: release its cache
+      if (last[kind]?.view) viewBytes -= last[kind].cost;
+      delete last[kind];
+      return { ...base, status: 'unavailable', reason: found.error, confirmations: refuseAll(confirmations) };
+    }
     const skipped = { ...found.skipped }, hits = new Set();
     const bump = (r) => (skipped[r] = (skipped[r] ?? 0) + 1);
     let list = found.files;
@@ -500,10 +563,11 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
     let core = !only && state?.viewKey === viewKey ? state.view : null;
     if (!core) {
       if (!snaps.size) {
-        core = { ...base, status: Object.keys(skipped).length ? 'partial' : 'none', ...(only ? { reason: 'snapshot_not_found' } : {}) };
+        core = { ...base, status: Object.keys(skipped).length ? 'partial' : 'none', confirmations: refuseAll(confirmations), ...(only ? { reason: 'snapshot_not_found' } : {}) };
       } else {
-        const r = reconcileExports(kind, [...snaps.values()], { today, confirmations, dedicatedFolder });
-        const partial = Object.keys(skipped).length || hits.size || r.warnings.includes('invalid_rows');
+        const folderComplete = !Object.keys(skipped).length && !hits.size;
+        const r = reconcileExports(kind, [...snaps.values()], { today, confirmations, dedicatedFolder, folderComplete });
+        const partial = !folderComplete || r.warnings.length; // warnings: invalid_rows, invalid_values
         core = { ...base, ...r, today, status: r.status === 'ok' && partial ? 'partial' : r.status };
       }
       core.skipped = skipped, (core.limits_hit = [...hits]);
