@@ -91,8 +91,9 @@ server.registerTool(
       'and per-day detail with small day limits: sleep_detail, heart_rate (all-day heart rate) and spo2 (max 3 days), hrv_detail (max 7), fitness_age and food_log (max 14). ' +
       'Without dates: the last 7 days (3 for the 3-day metrics) ending today or end_date. ' +
       'Returns a date-ordered list that covers every requested day once: {start_date, end_date, data} per window for range metrics, {date, data} per day for detail metrics. ' +
-      'Instead of data an entry may have status: empty (Garmin returned nothing), not_found (Garmin has no record; not a zero), unavailable or skipped (not retrieved; say so, do not treat as zero), ' +
-      'omitted (left out to keep the reply small; ask again with start_date set to the first omitted day).',
+      'Instead of data an entry may have status: empty (Garmin returned nothing), not_found (Garmin has no record; not a zero), not_shared (Garmin does not share it), ' +
+      'unavailable or skipped (not retrieved; say so, do not treat as zero), too_large (too big to send; ask for its narrower dates if given, then continue from the day after), ' +
+      'omitted (left out to keep the reply small; ask again with start_date set to the first omitted day). A day without a record is not a rest day.',
     inputSchema: z.object({
       metric: z.enum([...Object.keys(RANGE_METRICS), ...Object.keys(DAY_METRICS)]),
       start_date: day.optional().describe('First day, YYYY-MM-DD. Default: 6 days before end_date (2 for the 3-day metrics).'),

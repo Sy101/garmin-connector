@@ -2,14 +2,18 @@
 // `data` is always an ordered list that accounts for every requested day exactly once:
 // range metrics give { start_date, end_date, data | status }, per-day metrics give { date, data | status }.
 // status: empty (Garmin answered with nothing), not_found (Garmin said 404: not recorded or not available, never a zero),
-// unavailable (that part failed), skipped (not fetched after an earlier failure), omitted (left out to fit; ask again from there).
+// not_shared (403), unavailable (that part failed), skipped (not fetched after an earlier failure),
+// too_large (cannot be sent even alone: `chars`, and for several days a strictly smaller `narrower` request),
+// omitted (left out to fit; ask again from there). `meta` follows the shared result contract (docs/dev-results.md).
 import { UserError, compact, daysBetween, shiftDate, localDate } from './shared.js';
 import { KEY_PAGE } from './garmin.js';
 
 export const CHUNK_DAYS = 28; // smallest per-request window reported for Garmin range endpoints; longer ranges are split
 export const MAX_RANGE_DAYS = 366;
 const DEFAULT_DAYS = 7;
-const REPLY_BUDGET = 72_000; // shared run() cuts at 80,000; leaves room for `today`, meta and omitted markers
+const MAX_REPLY = 80_000; // shared run()'s limit for the whole JSON text, `today` and meta included
+const MAX_ENTRY = 70_000; // one window or day larger than this cannot be sent beside the rest of the reply and its meta
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 // Range endpoints take a start and end date in one call.
 export const RANGE_METRICS = {
@@ -35,7 +39,7 @@ export const DAY_METRICS = {
 };
 
 // Account identifiers and locations are not health data; they are dropped before anything is returned.
-const PRIVATE_KEY = /^(user(Profile)?(PK|Id)|profileId|owner(Id|DisplayName|FullName)|displayName|fullName|uuid)$|latitude|longitude/i;
+const PRIVATE_KEY = /^(user(Profile)?(PK|Id|Number)|userName|profileId|owner\w*|displayName|fullName|firstName|lastName|e?mail(Address)?|emailAddress|uuid|locationName|profileImage\w*)$|latitude|longitude/i;
 
 // Default span: the last min(7, cap) days ending at end_date (default today).
 export function resolveDays(metric, start_date, end_date, today = localDate(new Date())) {
@@ -48,77 +52,162 @@ export function resolveDays(metric, start_date, end_date, today = localDate(new 
   return days;
 }
 
-// `get(path, params, signal)` is the Garmin client's get. Returns { data, meta }; throws a UserError when nothing usable came back.
+// Key-fix text kept here so no client message is ever passed through (mirrors garmin.js HOW_TO_FIX).
+const KEY_FIX =
+  `Tell the user how to fix it: 1) open ${KEY_PAGE} (signed in to Garmin Connect), ` +
+  '2) click "Create Key", accept the terms, choose "1 year", and copy the key, ' +
+  '3) in Claude Desktop open Settings > Extensions, click the Garmin Connect extension, paste the new key into its settings and save, ' +
+  '4) switch the extension off and on again (or restart Claude Desktop) so the new key is used.';
+const KEY_PROBLEM = {
+  missing_key: 'No Garmin key has been set up yet.',
+  placeholder_key: 'The Garmin key setting is still empty (Claude Desktop passed a placeholder instead of a key).',
+  malformed_key: 'The Garmin key setting does not look like a key: it contains spaces, line breaks, quotes or other characters a key never has, probably from copying.',
+  bad_key: 'Garmin did not accept the key: it is mistyped, expired, or was deleted.',
+};
+const CANCELLED = 'The request was cancelled before Garmin answered.';
+const SKIP = new Error('skipped after an earlier failure'); // our abort reason
+// shortcut: the current client has no err.code, so its fixed key, network and skip messages are recognised by their start;
+// drop these once the transport with err.code is merged.
+const LEGACY = [
+  [/^No Garmin key has been set up yet\./, 'missing_key'],
+  [/^Garmin did not accept the key:/, 'bad_key'],
+  [/^Could not reach Garmin \(no connection\)/, 'offline'],
+  [/^Could not reach Garmin \(timed out\)/, 'timeout'],
+  [/^Skipped: an earlier part of this request failed\./, 'skipped'],
+];
+
+// One kind per failure, from status and code only (never from free text, except the legacy prefixes above).
+function kind(err) {
+  if (err === SKIP) return 'skipped';
+  const code = err?.code ?? (typeof err?.message === 'string' ? LEGACY.find(([re]) => re.test(err.message))?.[1] : undefined);
+  if (KEY_PROBLEM[code] || err?.status === 401) return code in KEY_PROBLEM ? code : 'bad_key';
+  if (code === 'cancelled' || code === 'skipped' || code === 'offline' || code === 'timeout') return code;
+  if (err?.status === 404) return 'not_found';
+  if (err?.status === 403 || code === 'not_shared') return 'not_shared';
+  if (err?.status === 429 || err?.status === 503 || code === 'busy') return 'busy';
+  return 'unavailable';
+}
+
+function message(metric, k, err) {
+  if (KEY_PROBLEM[k]) return `${KEY_PROBLEM[k]} ${KEY_FIX}`;
+  if (k === 'cancelled') return CANCELLED;
+  if (k === 'not_shared') return `Garmin does not share ${metric} through the Personal API.`;
+  if (k === 'offline') return 'Could not reach Garmin (no connection). Check the internet connection and try again.';
+  if (k === 'timeout') return 'Garmin did not answer in time. Try again in a few minutes, or ask for fewer days.';
+  if (k === 'busy') {
+    const at = retryAt(err);
+    return `Garmin is limiting requests right now. ${at ? `Try again after ${at}` : 'Wait a few minutes'}, and ask for fewer days at a time.`;
+  }
+  return `Garmin could not provide ${metric} right now${Number.isInteger(err?.status) ? ` (HTTP ${err.status})` : ''}. Try again later or ask for fewer days.`;
+}
+const retryAt = (err) => (Number.isFinite(err?.retryAt) ? new Date(err.retryAt).toISOString() : undefined);
+
+// `get(path, params, signal)` is the Garmin client's get. Returns { data, meta }; throws a UserError with fixed text
+// when the call is cancelled, the key is the problem, or nothing usable came back.
 export async function healthData(get, { metric, start_date, end_date }, { today, signal } = {}) {
   const days = resolveDays(metric, start_date, end_date, today);
+  if (signal?.aborted) throw new UserError(CANCELLED);
   const parts = [];
   if (RANGE_METRICS[metric]) {
     for (let i = 0; i < days.length; i += CHUNK_DAYS) {
       const [s, e] = [days[i], days[Math.min(i + CHUNK_DAYS, days.length) - 1]];
-      parts.push({ key: { start_date: s, end_date: e }, req: RANGE_METRICS[metric](s, e) });
+      parts.push({ key: { start_date: s, end_date: e }, days: days.slice(i, i + CHUNK_DAYS), req: RANGE_METRICS[metric](s, e) });
     }
   } else {
-    for (const d of days) parts.push({ key: { date: d }, req: DAY_METRICS[metric].req(d) });
+    for (const d of days) parts.push({ key: { date: d }, days: [d], req: DAY_METRICS[metric].req(d) });
   }
 
-  // In parallel (the client caps how many at once), in date order. A 404 only marks its own part.
-  // Any other failure keeps what already arrived and stops sending the rest; a sign-in failure or a cancelled call fails it all.
+  // In parallel (the client caps how many at once), in date order. A 404 only marks its own part. Any other failure
+  // keeps what already arrived and stops sending the rest; a key problem or a cancelled call fails it all.
   const stop = new AbortController();
-  const sig = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
-  let fatal, firstError;
-  const outcomes = await Promise.all(parts.map(async ({ req: [path, params] }) => {
-    try {
-      return { value: await get(path, params, sig) };
-    } catch (err) {
-      if (err.message?.includes(KEY_PAGE) || signal?.aborted) {
-        fatal ??= err;
-        stop.abort();
-        return { status: 'skipped' };
+  const onAbort = () => stop.abort(SKIP);
+  signal?.addEventListener('abort', onAbort, { once: true });
+  let outcomes;
+  try {
+    outcomes = await Promise.all(parts.map(async ({ req: [path, params] }) => {
+      try {
+        return { value: await get(path, params, stop.signal) };
+      } catch (err) {
+        const k = kind(err);
+        if (k !== 'not_found') stop.abort(SKIP);
+        return { k, err };
       }
-      if (err.status === 404) return { status: 'not_found' };
-      const skipped = stop.signal.aborted && err.status === undefined; // the client refuses queued requests once aborted
-      if (!skipped) firstError ??= err;
-      stop.abort();
-      return { status: skipped ? 'skipped' : 'unavailable' };
-    }
-  }));
-  if (fatal) throw fatal;
-  if (firstError && !outcomes.some((o) => 'value' in o)) throw new UserError(safeMessage(metric, firstError));
+    }));
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+  if (signal?.aborted || outcomes.some((o) => o.k === 'cancelled')) throw new UserError(CANCELLED);
+  const fatal = outcomes.find((o) => KEY_PROBLEM[o.k]);
+  if (fatal) throw new UserError(message(metric, fatal.k));
+  const failed = outcomes.find((o) => o.k && o.k !== 'not_found' && o.k !== 'skipped');
+  if (failed && !outcomes.some((o) => 'value' in o)) throw new UserError(message(metric, failed.k, failed.err));
 
-  const entries = parts.map(({ key }, i) => {
+  const entries = parts.map(({ key, days: span }, i) => {
     const o = outcomes[i];
-    if (!('value' in o)) return { ...key, status: o.status };
+    if (!('value' in o)) return { ...key, status: o.k === 'busy' || o.k === 'offline' || o.k === 'timeout' ? 'unavailable' : o.k };
     const v = compact(minimize(o.value));
-    const empty = v === undefined || (Array.isArray(v) && v.every((x) => x === null));
-    return empty ? { ...key, status: 'empty' } : { ...key, data: v };
+    if (v === undefined || (Array.isArray(v) && v.every((x) => x === null))) return { ...key, status: 'empty' };
+    const e = { ...key, data: v };
+    const chars = JSON.stringify(e).length;
+    if (chars <= MAX_ENTRY) return e;
+    // Strictly smaller and inside the window, sized from what did not fit; follow it, then continue from the day after.
+    const n = Math.min(span.length - 1, Math.max(1, Math.floor((span.length * MAX_ENTRY) / chars)));
+    return { ...key, status: 'too_large', chars, ...(key.start_date && span.length > 1 && { narrower: { start_date: span[0], end_date: span[n - 1] } }) };
   });
 
-  // Whole days or windows only: cut before the first entry that would not fit, and say where to continue.
-  let size = 0, kept = 0;
-  for (const e of entries) {
-    size += JSON.stringify(e).length + 1;
-    if (size > REPLY_BUDGET) break;
-    kept++;
+  const extra = {
+    warnings: failed ? [message(metric, failed.k, failed.err)] : [],
+    retry_at: outcomes.map((o) => retryAt(o.err)).filter(Boolean).sort().at(-1),
+  };
+  // Whole days or windows only: the most leading entries whose reply, meta included, fits; the rest are omitted.
+  for (let kept = entries.length; kept > 0; kept--) {
+    const data = entries.map((e, i) => (i < kept ? e : { ...(e.date ? { date: e.date } : { start_date: e.start_date, end_date: e.end_date }), status: 'omitted' }));
+    const meta = describe(metric, days, parts, data, extra);
+    if (JSON.stringify({ today: localDate(new Date()), data, meta }).length <= MAX_REPLY) return { data, meta };
   }
-  if (kept === 0) {
-    const k = entries[0];
-    throw new UserError(k.date
-      ? `${metric} for ${k.date} is too large to return in one reply.`
-      : `Too much ${metric} data for one reply. Ask for fewer days, for example ${k.start_date} to ${shiftDate(k.start_date, 6)}.`);
-  }
-  const data = entries.map((e, i) => (i < kept ? e : { ...(e.date ? { date: e.date } : { start_date: e.start_date, end_date: e.end_date }), status: 'omitted' }));
-  const missing = data.filter((e) => e.status && e.status !== 'empty').map(({ data: _, ...e }) => e);
-  const next = data[kept]?.date ?? data[kept]?.start_date;
-  const meta = {
+  throw new UserError(`Too much ${metric} data for one reply. Ask for fewer days at a time.`);
+}
+
+// meta per the shared contract: what was asked, which days the data shows, what is missing and where to continue.
+// A day counts as present only when the reply shows it: a per-day answer, or a row whose calendarDate names it.
+function describe(metric, days, parts, data, { warnings, retry_at }) {
+  const present = new Set(), missing = [], windows = [];
+  let unverified = false, anyData = false, gaps = false;
+  data.forEach((e, i) => {
+    const span = parts[i].days;
+    const win = { start: span[0], end: span.at(-1) };
+    if (e.status === 'omitted') return;
+    if (e.status) {
+      gaps ||= e.status !== 'empty' && e.status !== 'not_found';
+      windows.push({ ...win, reason: e.status, ...(e.narrower && { narrower: e.narrower }) });
+      if (e.status !== 'too_large') missing.push(...span);
+      return;
+    }
+    anyData = true;
+    if (e.date) return present.add(e.date);
+    const rows = Array.isArray(e.data) ? e.data.filter((r) => r !== null) : null;
+    if (!rows?.length || !rows.every((r) => typeof r?.calendarDate === 'string' && ISO_DAY.test(r.calendarDate))) return (unverified = true);
+    const seen = new Set(rows.map((r) => r.calendarDate));
+    for (const d of span) {
+      if (seen.has(d)) present.add(d);
+      else missing.push(d); // no row for that day: absent, never a zero or a rest day
+    }
+  });
+  const omitted = data.find((e) => e.status === 'omitted');
+  const dated = [...present].sort();
+  if (unverified) warnings = [...warnings, `Garmin answered, but which days have ${metric} records was not checked; do not treat a day without a record as zero or rest.`];
+  return {
     source: 'garmin',
     metric,
-    requested: { start_date: days[0], end_date: days.at(-1), defaulted: !start_date || !end_date },
-    complete: missing.length === 0, // every part was answered; says nothing about which days the watch recorded
-    missing,
-    warnings: firstError ? [safeMessage(metric, firstError)] : [],
-    continuation: next ? { tool: 'get_health_data', arguments: { metric, start_date: next, end_date: days.at(-1) } } : undefined,
+    requested: { start: days[0], end: days.at(-1) },
+    ...(dated.length && { observed: { start: dated[0], end: dated.at(-1) } }),
+    completeness: !anyData && !gaps && !omitted ? 'empty' : gaps || omitted || missing.length ? 'partial' : unverified ? undefined : 'complete',
+    ...(missing.length && { missing_dates: missing.sort() }),
+    ...(windows.length && { missing_windows: windows }),
+    ...(warnings.length && { warnings }),
+    ...(retry_at && { retry_at }),
+    ...(omitted && { continuation: { start_date: omitted.date ?? omitted.start_date, end_date: days.at(-1) } }),
   };
-  return { data, meta };
 }
 
 // Recursively drops PRIVATE_KEY fields; array positions are kept (Garmin uses them as columns).
@@ -126,12 +215,4 @@ function minimize(v) {
   if (Array.isArray(v)) return v.map(minimize);
   if (!v || typeof v !== 'object') return v;
   return Object.fromEntries(Object.entries(v).filter(([k]) => !PRIVATE_KEY.test(k)).map(([k, x]) => [k, minimize(x)]));
-}
-
-// No upstream body or endpoint path in what the user sees.
-function safeMessage(metric, err) {
-  if (err.status === 429) return err.message;
-  if (err.status === 403) return `Garmin does not share ${metric} through the Personal API.`;
-  if (/^Could not reach Garmin/.test(err.message)) return err.message;
-  return `Garmin could not provide ${metric} right now${err.status ? ` (HTTP ${err.status})` : ''}. Try again later or ask for fewer days.`;
 }

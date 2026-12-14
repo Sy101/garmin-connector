@@ -115,11 +115,11 @@ test('once part of a long pull fails, the queued rest is skipped, not sent', asy
   s.stop();
 });
 
-test('long ranges are split into 28-day requests and merged', async () => {
+test('long ranges are split into 28-day requests, one entry per window', async () => {
   const s = startServer('good-key');
   const r = await s.call('get_health_data', { metric: 'stress', start_date: '2026-10-01', end_date: '2026-11-29' });
   assert.ok(!r.isError);
-  assert.equal(data(r).length, 3); // 60 days -> 3 requests, arrays concatenated
+  assert.equal(data(r).length, 3); // 60 days -> 3 requests -> 3 date-ordered window entries
   s.stop();
 });
 
@@ -162,7 +162,7 @@ test('a day without data does not sink the others', async () => {
   const r = await s.call('get_health_data', { metric: 'hrv_detail', start_date: '2026-12-01', end_date: '2026-12-03' });
   assert.ok(!r.isError);
   const d = data(r);
-  assert.deepEqual(d[1], { date: '2026-12-02', status: 'not_found' }); // the empty day is marked, not an error
+  assert.deepEqual(d[1], { date: '2026-12-02', status: 'not_found' }); // the 404 day is listed as not_found, not dropped and not an error
   assert.equal(d[2].data.hrvSummary.lastNightAvg, 50);
   s.stop();
 });

@@ -5,7 +5,8 @@
 // Range metrics: { start_date, end_date, data } or { start_date, end_date, status }.
 // Per-day metrics: { date, data } or { date, status }.
 // status: empty (Garmin answered with nothing), not_found (404, no claim of zero), unavailable (failed),
-// skipped (not fetched after an earlier failure), omitted (left out to fit the reply; ask again from there).
+// skipped (not fetched after an earlier failure), omitted (left out to fit the reply; ask again from there),
+// too_large (cannot be sent even alone: has chars, and for a window of several days a strictly smaller `narrower` request).
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -187,13 +188,17 @@ test('G2: an authorization failure fails the whole call, even when other parts s
   bad.stop();
 });
 
-test('privacy: account identifiers and locations are dropped from health records, values kept', async () => {
-  answer = () => ({ body: [{ userProfilePK: SECRET, userProfileId: SECRET, displayName: SECRET, startLatitude: 47.1, startLongitude: 8.5, nested: { ownerDisplayName: SECRET, uuid: SECRET }, totalSteps: 0, restingHeartRate: 52 }] });
+test('privacy: account identifiers, names, contact details, images and locations are dropped at any depth, values kept', async () => {
+  const leak = { userProfilePK: SECRET, userProfileId: SECRET, userProfileNumber: SECRET, userName: SECRET, displayName: SECRET, fullName: SECRET,
+    firstName: SECRET, lastName: SECRET, email: SECRET, emailAddress: SECRET, locationName: SECRET, uuid: SECRET,
+    profileImageUrlLarge: SECRET, profileImageUrlMedium: SECRET, profileImageUrlSmall: SECRET, profileImageUuid: SECRET, ownerProfileImageUrlSmall: SECRET,
+    startLatitude: 47.1, startLongitude: 8.5 };
+  answer = () => ({ body: [{ ...leak, nested: { ...leak, deeper: [{ ...leak, ownerDisplayName: SECRET }] }, totalSteps: 0, restingHeartRate: 52 }] });
   const r = await call({ metric: 'daily_summary', start_date: '2026-02-01', end_date: '2026-02-01' });
   const { data } = parse(r);
-  assert.ok(!r.content[0].text.includes(SECRET));
+  assert.ok(!r.content[0].text.includes(SECRET), r.content[0].text);
   assert.ok(!/Latitude|Longitude/.test(r.content[0].text));
-  assert.deepEqual(data[0].data, [{ totalSteps: 0, restingHeartRate: 52 }]); // zero is a value, not a gap
+  assert.deepEqual(data[0].data, [{ nested: { deeper: [null] }, totalSteps: 0, restingHeartRate: 52 }]); // zero is a value; array positions stay
 });
 
 test('S1: a reply that would be too big ends on a whole day, parses, stays under 80,000 characters and can be continued', async () => {
@@ -219,9 +224,138 @@ test('S1: a reply that would be too big ends on a whole day, parses, stays under
   assert.deepEqual(seen, daysFrom(a, b)); // exact reconstruction across calls
 });
 
-test('S1: one day too large to return at all is an error that says to narrow, not a cut reply', async () => {
+const rows = (a, b, chars) => daysFrom(a, b).map((d) => ({ calendarDate: d, pad: 'x'.repeat(chars) }));
+const spanOf = (path, q) => requestedSpan({ path, query: q });
+
+test('S1: an oversized middle day is marked too_large and the later days still arrive', async () => {
+  answer = (path, q) => {
+    const d = spanOf(path, q)[0];
+    return { body: d === '2026-04-02' ? { samples: 'y'.repeat(100_000) } : { date: d, kcal: 1800 } };
+  };
+  const r = await call({ metric: 'food_log', start_date: '2026-04-01', end_date: '2026-04-03' });
+  assert.ok(r.content[0].text.length <= 80_000);
+  const { data } = parse(r);
+  assert.deepEqual(data[0], { date: '2026-04-01', data: { date: '2026-04-01', kcal: 1800 } });
+  assert.equal(data[1].date, '2026-04-02');
+  assert.equal(data[1].status, 'too_large');
+  assert.ok(data[1].chars > 80_000);
+  assert.deepEqual(data[2], { date: '2026-04-03', data: { date: '2026-04-03', kcal: 1800 } });
+});
+
+test('S1: one day too large to send at all is marked too_large with its size, not an error or a cut reply', async () => {
   answer = () => ({ body: { samples: Array.from({ length: 20000 }, (_, i) => [i, 60]) } });
-  const r = await call({ metric: 'heart_rate', start_date: '2026-04-01', end_date: '2026-04-01' });
+  for (const metric of ['heart_rate', 'steps']) {
+    const r = await call({ metric, start_date: '2026-04-01', end_date: '2026-04-01' });
+    assert.ok(r.content[0].text.length < 2000);
+    const [e] = parse(r).data;
+    assert.equal(e.status, 'too_large');
+    assert.ok(e.chars > 80_000);
+    assert.equal(e.narrower, undefined); // nothing smaller than one day to offer
+  }
+});
+
+// Follows every too_large narrowing and omitted continuation; returns the days that came back as data.
+async function collect(metric, a, b) {
+  const got = [];
+  const todo = [[a, b]];
+  const limit = 2 * daysFrom(a, b).length + 10; // at most two days fit per reply here
+  for (let calls = 0; todo.length; calls++) {
+    assert.ok(calls < limit, 'continuation must make progress');
+    const [s, e] = todo.shift();
+    const r = await call({ metric, start_date: s, end_date: e });
+    assert.ok(r.content[0].text.length <= 80_000);
+    const { data } = parse(r);
+    assert.deepEqual(coveredDays(data), daysFrom(s, e));
+    for (const en of data) {
+      if (en.data) got.push(...en.data.map((x) => x.calendarDate));
+      else if (en.status === 'too_large') {
+        const n = en.narrower;
+        assert.ok(n, `a window of several days offers a narrower request: ${JSON.stringify(en)}`);
+        assert.equal(n.start_date, en.start_date);
+        assert.ok(n.start_date <= n.end_date && n.end_date < en.end_date, 'strictly smaller and inside the window');
+        todo.unshift([n.start_date, n.end_date], [shift(n.end_date, 1), en.end_date]);
+      } else if (en.status === 'omitted') {
+        todo.unshift([en.start_date, e]);
+        break;
+      } else assert.fail(`unexpected ${en.status}`);
+    }
+  }
+  return got.sort();
+}
+
+test('S1: oversized 1, 3, 7 and 28-day windows offer valid narrower requests, and following them reaches every day', async () => {
+  answer = (path, q) => ({ body: rows(...spanOf(path, q), 30_000) }); // 30k characters a day: at most two days fit
+  for (const n of [1, 3, 7, 28]) {
+    const [a, b] = ['2026-02-01', shift('2026-02-01', n - 1)];
+    assert.deepEqual(await collect('steps', a, b), daysFrom(a, b), `${n} days`);
+  }
+  // Several windows, some too large: later windows are still returned or continued.
+  assert.deepEqual(await collect('steps', '2026-01-01', '2026-03-31'), daysFrom('2026-01-01', '2026-03-31'));
+});
+
+test('G2: more than six windows with one failure: answered windows keep data, never-sent ones are skipped, the failed one unavailable', async () => {
+  answer = (path, q) => {
+    const [a] = spanOf(path, q);
+    if (a === '2025-01-29') return { status: 500, body: SECRET };
+    return { body: [{ calendarDate: a }], delay: a === '2025-01-01' ? 0 : 150 };
+  };
+  const r = await call({ metric: 'steps', start_date: '2025-01-01', end_date: '2025-12-31' }); // 14 windows
+  const { data } = parse(r);
+  assert.equal(data.length, 14);
+  assert.deepEqual(coveredDays(data), daysFrom('2025-01-01', '2025-12-31'));
+  const sent = new Set(gets.map((g) => spanOf(g.path, g.query)[0]));
+  for (const e of data) {
+    if (e.start_date === '2025-01-29') assert.equal(e.status, 'unavailable');
+    else if (sent.has(e.start_date)) assert.deepEqual(e.data, [{ calendarDate: e.start_date }], `${e.start_date} was answered, so it is kept`);
+    else assert.equal(e.status, 'skipped', `${e.start_date} was never sent`);
+  }
+  assert.ok(data.some((e) => e.status === 'skipped'), 'the queued rest is not sent after a failure');
+  assert.ok(!r.content[0].text.includes(SECRET));
+});
+
+test('errors: 403 is "not shared", never the key fix; a 500 that mentions the key page is not a sign-in failure', async () => {
+  answer = () => ({ status: 403, body: SECRET });
+  let r = await call({ metric: 'hydration' });
   assert.ok(r.isError);
-  assert.ok(r.content[0].text.length < 2000);
+  assert.match(r.content[0].text, /not share/);
+  assert.doesNotMatch(r.content[0].text, /Create Key|-service\/|SECRET/);
+  answer = () => ({ status: 500, body: `${SECRET} https://connect.garmin.com/app/settings/personalApiToken Create Key` });
+  for (const metric of ['steps', 'heart_rate']) {
+    r = await call({ metric });
+    assert.ok(r.isError);
+    assert.doesNotMatch(r.content[0].text, /Create Key|personalApiToken|SECRET|-service\//, r.content[0].text);
+  }
+});
+
+test('errors: 429 says to wait, bad JSON and an unreachable Garmin say so, none show bodies or paths', async () => {
+  answer = () => ({ status: 429, body: SECRET });
+  let r = await call({ metric: 'stress' });
+  assert.ok(r.isError);
+  assert.match(r.content[0].text, /limit|wait|busy/i);
+  assert.doesNotMatch(r.content[0].text, /SECRET|-service\//);
+  answer = () => ({ body: `{not json ${SECRET}` });
+  r = await call({ metric: 'spo2' });
+  assert.ok(r.isError);
+  assert.doesNotMatch(r.content[0].text, /SECRET|-service\/|Create Key/);
+  answer = (path, q) => (spanOf(path, q)[0] === '2026-05-02' ? { body: '{oops' } : { body: { ok: 1 } });
+  const { data } = parse(await call({ metric: 'heart_rate', start_date: '2026-05-01', end_date: '2026-05-03' }));
+  assert.equal(data.find((e) => e.date === '2026-05-02').status, 'unavailable');
+  assert.deepEqual(data.find((e) => e.date === '2026-05-01').data, { ok: 1 });
+  const offline = startMcp('server/index.mjs', { GARMIN_PERSONAL_API_KEY: 'good-key', GARMIN_PERSONAL_API_BASE_URL: 'http://127.0.0.1:1' });
+  r = await offline.call('get_health_data', { metric: 'steps' });
+  offline.stop();
+  assert.ok(r.isError);
+  assert.match(r.content[0].text, /reach Garmin|connection/i);
+  assert.doesNotMatch(r.content[0].text, /cancel|Create Key/i);
+});
+
+test('G1: only start_date runs to today and respects the cap before any request', async () => {
+  const today = todayLocal();
+  const { data } = parse(await call({ metric: 'heart_rate', start_date: shift(today, -2) }));
+  assert.deepEqual(coveredDays(data), daysFrom(shift(today, -2), today));
+  gets = [];
+  const r = await call({ metric: 'heart_rate', start_date: shift(today, -3) });
+  assert.ok(r.isError);
+  assert.equal(gets.length, 0);
+  assert.ok(parse(await call({ metric: 'steps', start_date: shift(today, -40) })).data.length === 2);
 });
