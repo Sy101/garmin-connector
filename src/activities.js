@@ -13,17 +13,20 @@ const IDENTITY_NAMES = new Set([
   'userid', 'userpk', 'usernumber', 'userprofileid', 'userprofilepk', 'userprofilenumber',
   'username', 'userdisplayname', 'userfullname', 'userprofilefullname', 'userprofiledisplayname',
   'profileid', 'displayname', 'fullname', 'firstname', 'lastname', 'nickname', 'email', 'emailaddress', 'useremail',
+  'garminguid', 'userguid', 'useruuid', 'profileuuid', 'userprofileuuid', // account ids; an item's own id (activityUUID) is kept
 ]);
 // `owner` + one of these suffixes (ownerId, owner_full_name, …); not owner-anything, so ownerless and ownershipType stay.
-const OWNER_SUFFIXES = new Set(['', 'id', 'pk', 'number', 'userid', 'userpk', 'profileid', 'profilepk', 'userprofileid', 'userprofilepk', 'name', 'username', 'fullname', 'displayname', 'firstname', 'lastname', 'nickname', 'email', 'emailaddress']);
+const OWNER_SUFFIXES = new Set(['', 'id', 'pk', 'number', 'guid', 'uuid', 'userid', 'userpk', 'profileid', 'profilepk', 'userprofileid', 'userprofilepk', 'name', 'username', 'fullname', 'displayname', 'firstname', 'lastname', 'nickname', 'email', 'emailaddress']);
 // Objects that describe the account owner as a whole; dropped with everything inside.
 const IDENTITY_CONTAINERS = new Set(['owner', 'owners', 'ownerdto', 'userinfo', 'userinfodto']);
 const norm = (k) => k.toLowerCase().replace(/[_-]/g, '');
+// Profile pictures: profileImage… (profileImageUrlLarge) and profileImg… (profileImgNameLarge in workout author blocks).
+const PROFILE_IMAGE = /^(?:user)?profileim(?:age|g)/;
 
 export function isIdentityKey(key) {
   const k = norm(key);
-  if (IDENTITY_NAMES.has(k) || IDENTITY_CONTAINERS.has(k) || k.startsWith('profileimage') || k.startsWith('userprofileimage')) return true;
-  return k.startsWith('owner') && (OWNER_SUFFIXES.has(k.slice(5)) || k.slice(5).startsWith('profileimage'));
+  if (IDENTITY_NAMES.has(k) || IDENTITY_CONTAINERS.has(k) || PROFILE_IMAGE.test(k)) return true;
+  return k.startsWith('owner') && (OWNER_SUFFIXES.has(k.slice(5)) || /^profileim(?:age|g)/.test(k.slice(5)));
 }
 
 // Removes identity keys (and identity containers, whole) at any depth; everything else, array positions included, is kept.

@@ -466,6 +466,20 @@ test('identity: every casing, every container and the userInfoDto repro are gone
   assert.equal(kept.user_display_name, 'ZZID user_display_name');
 });
 
+test('identity: a linked workout author block (profile pk, names, profileImgName*) is gone; the workout stays', async () => {
+  const author = { userProfilePk: 4243, displayName: 'zzid-author-uuid', fullName: 'ZZID Author', profileImgNameLarge: 'zzid-l.png', profileImgNameMedium: 'zzid-m.png', profileImgNameSmall: 'zzid-s.png' };
+  S.workouts = () => [200, [{ workoutId: 9, workoutName: 'Tempo', author, activityUUID: { uuid: 'a1b2' } }]];
+  S.detail = (id) => [200, { ...detail(id), activityUUID: { uuid: 'c3d4' } }];
+  const r = await s.call('get_activity', { activity_id: '5', include_raw: true });
+  assert.doesNotMatch(text(r), /zzid/i);
+  const d = body(r).data;
+  assert.equal(d.linked_workouts[0].workoutName, 'Tempo');
+  assert.deepEqual(d.linked_workouts[0].author ?? {}, {});
+  assert.deepEqual(d.activity.activityUUID, { uuid: 'c3d4' }); // the activity's own id, kept
+  S.workouts = () => [200, { garminGUID: 'zzid-guid', author, workoutName: 'Tempo' }];
+  assert.doesNotMatch(text(await s.call('get_activity', { activity_id: '5', include_raw: true })), /zzid/i);
+});
+
 test('descriptions: include_raw says identity is still dropped; null entries in arrays are explained', async () => {
   const { tools } = await s.list();
   const ga = tools.find((t) => t.name === 'get_activity');
