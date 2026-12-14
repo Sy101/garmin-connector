@@ -6,21 +6,38 @@ import { localDate } from './shared.js';
 // Account identifiers and coordinates, dropped from ordinary summaries even though they are numbers.
 const PRIVATE_KEY = /^(id|owner.*|user.*|device.*|profile.*)$|pk$|uuid|latitude|longitude/i;
 
-// The account owner's identity (P2), the one rule for every answer: owner*, user ids and names, names, e-mail, profile images.
-// Case-sensitive camelCase boundaries, so real data such as displayNameOfCourse or ownerless is kept.
-export const IDENTITY_KEY = /^(?:owner(?:[A-Z_].*)?|user(?:Profile)?(?:PK|Pk|Id|ID|Number)|user(?:Name|DisplayName|FullName)|profileId|displayName|fullName|firstName|lastName|nickname|(?:user)?[eE]-?mail(?:Address)?|(?:user)?[pP]rofileImage.*)$/;
+// ---- The account owner's identity (P2): the one rule, for every answer and reusable by other modules. ----
+// A key is normalised (lower case, '_' and '-' removed) and compared with explicit names, so displayName, display_name,
+// DISPLAYNAME and display-name all match, while real data such as displayNameOfCourse, ownerless or userMaxHeartRate does not.
+const IDENTITY_NAMES = new Set([
+  'userid', 'userpk', 'usernumber', 'userprofileid', 'userprofilepk', 'userprofilenumber',
+  'username', 'userdisplayname', 'userfullname', 'userprofilefullname', 'userprofiledisplayname',
+  'profileid', 'displayname', 'fullname', 'firstname', 'lastname', 'nickname', 'email', 'emailaddress', 'useremail',
+]);
+// `owner` + one of these suffixes (ownerId, owner_full_name, …); not owner-anything, so ownerless and ownershipType stay.
+const OWNER_SUFFIXES = new Set(['', 'id', 'pk', 'number', 'userid', 'userpk', 'profileid', 'profilepk', 'userprofileid', 'userprofilepk', 'name', 'username', 'fullname', 'displayname', 'firstname', 'lastname', 'nickname', 'email', 'emailaddress']);
+// Objects that describe the account owner as a whole; dropped with everything inside.
+const IDENTITY_CONTAINERS = new Set(['owner', 'owners', 'ownerdto', 'userinfo', 'userinfodto']);
+const norm = (k) => k.toLowerCase().replace(/[_-]/g, '');
 
-// Removes identity keys at any depth; everything else, array positions included, is kept.
+export function isIdentityKey(key) {
+  const k = norm(key);
+  if (IDENTITY_NAMES.has(k) || IDENTITY_CONTAINERS.has(k) || k.startsWith('profileimage') || k.startsWith('userprofileimage')) return true;
+  return k.startsWith('owner') && (OWNER_SUFFIXES.has(k.slice(5)) || k.slice(5).startsWith('profileimage'));
+}
+
+// Removes identity keys (and identity containers, whole) at any depth; everything else, array positions included, is kept.
 export function stripIdentity(v) {
   if (Array.isArray(v)) return v.map(stripIdentity);
   if (!v || typeof v !== 'object') return v;
-  return Object.fromEntries(Object.entries(v).filter(([k]) => !IDENTITY_KEY.test(k)).map(([k, x]) => [k, stripIdentity(x)]));
+  return Object.fromEntries(Object.entries(v).filter(([k]) => !isIdentityKey(k)).map(([k, x]) => [k, stripIdentity(x)]));
 }
 
 const isEmpty = (v) => v == null || (typeof v === 'object' && Object.keys(v).length === 0);
-// A main reply (the activity, the profile) must have content.
+const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+// A main reply (the activity, the profile) must be a non-empty plain object.
 export function required(v, what) {
-  if (isEmpty(v) || typeof v !== 'object') throw new GarminError(`Garmin sent an empty reply for ${what}. Try again later.`);
+  if (!isPlainObject(v) || isEmpty(v)) throw new GarminError(`Garmin sent an empty or unexpected reply for ${what}. Try again later.`);
   return v;
 }
 
@@ -98,10 +115,10 @@ const isCancelled = (err) => err instanceof GarminError && (codeOf(err) === 'can
 function statusText(s, what) {
   return s === 401 ? BAD_KEY
     : s === 403 ? `Garmin does not share ${what} through the Personal API.`
-    : s === 404 ? `Garmin has no ${what}. Check the ID or date, or that the watch recorded it.`
+    : s === 404 ? `Garmin found nothing for ${what}.`
     : s === 429 ? 'Garmin is limiting requests right now. Wait a few minutes, then ask for less data at a time.'
-    : s >= 500 ? `Garmin had a problem returning ${what} (HTTP ${s}). Try again in a few minutes.`
-    : s ? `Garmin could not return ${what} (HTTP ${s}).`
+    : s >= 500 ? `Garmin had a problem with ${what} (HTTP ${s}). Try again in a few minutes.`
+    : s ? `Garmin could not answer for ${what} (HTTP ${s}).`
     : `Garmin sent a reply for ${what} that could not be read. Try again later.`;
 }
 
@@ -123,7 +140,9 @@ export function safeError(err, what) {
 export async function optional(promise, what) {
   try {
     const value = await promise;
-    return isEmpty(value) ? { value: null, missing: true } : { value };
+    if (isEmpty(value)) return { value: null, missing: true };
+    if (typeof value !== 'object') return { failed: `${what[0].toUpperCase()}${what.slice(1)} could not be read: Garmin sent an unexpected reply.` };
+    return { value };
   } catch (err) {
     if (err instanceof GarminError && err.status === 404) return { value: null, missing: true };
     if (!(err instanceof GarminError) || isAuthError(err) || isCancelled(err)) throw safeError(err, what);

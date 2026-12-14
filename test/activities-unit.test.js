@@ -1,11 +1,12 @@
 // safeError and optional() from src/activities.js: safe text, transport codes, and the old client's text as fallback.
-// The transport contract (085d756): GarminError with fixed text and an own `code`, `retryAt` (ms) for busy.
+// The transport contract (085d756, 2a1498d): GarminError with fixed text and an own `code`, `retryAt` (ms) for busy.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, copyFileSync, rmSync } from 'node:fs';
 import * as A from '../src/activities.js';
 import { GarminError } from '../src/garmin.js';
+import { IDENTITY_NAMES, CONTAINER_NAMES, SURVIVOR_NAMES, casings } from './identity-cases.js';
 
 const KEY_PAGE = 'https://connect.garmin.com/app/settings/personalApiToken';
 const RETRY = Date.UTC(2026, 11, 14, 12, 0, 0);
@@ -96,6 +97,64 @@ test('optional: an empty reply (null, {}, []) is missing, like a 404', async () 
   assert.deepEqual(A.linkedWorkouts([{}, null], true), []);
 });
 
+test('optional: a non-empty primitive reply (5, "x", true, 0, false) is unreadable: a gap with a warning, not "none"', async () => {
+  for (const v of [5, 'x', true, 0, false]) {
+    const r = await A.optional(Promise.resolve(v), 'heart rate zones');
+    assert.equal(typeof r.failed, 'string', JSON.stringify(v));
+    assert.match(r.failed, /^Heart rate zones could not be read/);
+  }
+});
+
+test('required: only a non-empty plain object is a usable main reply', () => {
+  for (const v of [null, undefined, {}, [], [1], [{ activityId: 5 }], 5, 'x', true]) {
+    assert.throws(() => A.required(v, 'this activity'), (e) => e instanceof GarminError && /empty|could not be read|unexpected/i.test(e.message), JSON.stringify(v));
+  }
+  const ok = { activityId: 5 };
+  assert.equal(A.required(ok, 'this activity'), ok);
+});
+
+// ---- account identity rule (C) ----
+test('identity rule is exported for reuse: isIdentityKey(key)', () => {
+  assert.equal(typeof A.isIdentityKey, 'function');
+  assert.equal(typeof A.stripIdentity, 'function');
+});
+
+test('identity: every identity name in every casing is dropped at top level, nested and in arrays', () => {
+  for (const name of IDENTITY_NAMES) {
+    for (const k of casings(name)) {
+      assert.equal(A.isIdentityKey?.(k), true, k);
+      const input = { [k]: 'ZZID', keep: 1, nested: { [k]: 7, deeper: [{ [k]: 'ZZID', keep: 0 }] }, list: [{ [k]: 'ZZID' }, 5] };
+      assert.deepEqual(A.stripIdentity(input), { keep: 1, nested: { deeper: [{ keep: 0 }] }, list: [{}, 5] }, k);
+    }
+  }
+});
+
+test('identity: an identity container is dropped whole, in every casing, wherever it is', () => {
+  for (const name of [...CONTAINER_NAMES, 'ownerDTO', 'userInfoDTO']) {
+    for (const k of casings(name)) {
+      const block = { id: 4243, fullName: 'ZZID', displayname: 'zzid-uuid', userPro: false, sizeCount: 0 };
+      assert.deepEqual(A.stripIdentity({ [k]: block, keep: false }), { keep: false }, `${k} object`);
+      assert.deepEqual(A.stripIdentity({ [k]: [{ id: 1, fullName: 'ZZID' }], keep: [] }), { keep: [] }, `${k} array`);
+      assert.deepEqual(A.stripIdentity({ metadataDTO: { [k]: block, other: 1 }, list: [{ [k]: 'ZZID', n: 0 }] }), { metadataDTO: { other: 1 }, list: [{ n: 0 }] }, `${k} nested`);
+    }
+  }
+});
+
+test('identity: real data with look-alike names survives in every casing, with zero, false and empty values', () => {
+  for (const name of SURVIVOR_NAMES) {
+    for (const k of casings(name)) {
+      assert.equal(A.isIdentityKey?.(k), false, k);
+      const input = { activityName: "Owner's ride", [k]: 0, arr: [{ [k]: false }], o: { [k]: [] }, s: { [k]: 'Lakeside loop' } };
+      assert.deepEqual(A.stripIdentity(input), input, k);
+    }
+  }
+});
+
+test('identity: the review repro, a lowercase userInfoDto block under metadataDTO, is gone', () => {
+  const activity = { activityId: 5, metadataDTO: { userInfoDto: { userProfilePk: 4243, displayname: 'zzid-uuid', fullname: 'ZZID Full', profileImageUrlLarge: 'https://zzid.example/l.png', userPro: false }, lapCount: 0 } };
+  assert.deepEqual(A.stripIdentity(activity), { activityId: 5, metadataDTO: { lapCount: 0 } });
+});
+
 test('old client fallback: 404 missing, 401 and Skipped rethrown, other statuses a safe gap', async () => {
   assert.deepEqual(await A.optional(Promise.reject(leaky(404)), 'linked workouts'), { value: null, missing: true });
   await assert.rejects(A.optional(Promise.reject(leaky(401)), 'linked workouts'), /Create Key/);
@@ -122,8 +181,9 @@ test('stripIdentity: one rule removes owner and user identity at any depth and k
   assert.deepEqual(A.stripIdentity([null, 1, 'a']), [null, 1, 'a']);
 });
 
-// The real transport module from the transport branch, copied beside this branch's activities.js and shared.js.
-const TRANSPORT = '085d756';
+// The real transport module from the transport branch (round 2), copied beside this branch's activities.js and shared.js.
+// The copy lives under node_modules/.cache (git-ignored) because shared.js imports zod, which an OS temp folder cannot resolve.
+const TRANSPORT = '2a1498d';
 const dir = new URL(`../node_modules/.cache/activities-transport-${process.pid}/`, import.meta.url);
 let T, AT, transportMissing;
 before(async () => {
@@ -136,7 +196,7 @@ before(async () => {
     T = await import(new URL('garmin.js', dir).href);
     AT = await import(new URL('activities.js', dir).href);
   } catch {
-    transportMissing = `transport commit ${TRANSPORT} not available`;
+    transportMissing = `SKIPPED: transport commit ${TRANSPORT} (src/garmin.js) is not in this repository, so the real-transport error test did not run`;
   }
 });
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -158,7 +218,10 @@ const failWith = async (client, signal) => {
 };
 
 test('real transport errors: main call and each optional part', async (t) => {
-  if (transportMissing) return t.skip(transportMissing);
+  if (transportMissing) {
+    console.warn(transportMissing); // loud on stderr as well as in the test report
+    return t.skip(transportMissing);
+  }
   const scenarios = [
     ['missing_key', () => T.createGarminClient('', { fetchImpl: fakeFetch(() => assert.fail('no network')) })],
     ['placeholder_key', () => T.createGarminClient('${user_config.garmin_api_key}', { fetchImpl: fakeFetch(() => assert.fail('no network')) })],

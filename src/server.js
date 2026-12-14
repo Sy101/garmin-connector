@@ -73,7 +73,7 @@ server.registerTool(
       if (start_date && end_date && start_date > end_date) throw new GarminError('start_date is after end_date.');
       const items = await garmin.get('/activitylist-service/activities/search/activities', {
         start: offset, limit, startDate: start_date, endDate: end_date, activityType: activity_type,
-      }, ctx?.mcpReq?.signal).catch((err) => { throw safeError(err, 'activities for this search'); });
+      }, ctx?.mcpReq?.signal).catch((err) => { throw safeError(err, 'this activity search'); });
       if (items !== null && !Array.isArray(items)) throw new GarminError('Garmin sent an unexpected activity list. Try again later.');
       const list = (items ?? []).map(listActivity);
       // Same search, next whole records; undefined filters drop out of the JSON.
@@ -92,10 +92,10 @@ server.registerTool(
   'get_activity',
   {
     title: 'Get one Garmin activity',
-    description: 'Summary of one activity by its activityId (from list_activities), including split summaries and any planned workout it was linked to. For laps and heart rate/pace/power over time, use get_activity_samples. Location, device and account fields are left out unless include_raw is true.',
+    description: 'Summary of one activity by its activityId (from list_activities), including split summaries and any planned workout it was linked to. For laps and heart rate/pace/power over time, use get_activity_samples. Location and device fields are left out unless include_raw is true. The account owner\'s identity (names, user ids, e-mail, profile images) is always left out; an array entry that held only such fields appears as null, so positions stay.',
     inputSchema: z.object({
       activity_id: activityId,
-      include_raw: z.boolean().default(false).describe("Return Garmin's full, unfiltered reply, including location. Only when the user asks for a field the summary lacks."),
+      include_raw: z.boolean().default(false).describe("Return Garmin's whole reply, including location and device, minus the account owner's identity fields (dropped even here). Only when the user asks for a field the summary lacks."),
     }),
     annotations: READ_ONLY,
   },
@@ -103,7 +103,7 @@ server.registerTool(
     run(async () => {
       const signal = ctx?.mcpReq?.signal;
       const [activity, workouts] = await Promise.all([
-        garmin.get(`/activity-service/activity/${activity_id}`, undefined, signal).catch((err) => { throw safeError(err, 'activity with this activityId'); }),
+        garmin.get(`/activity-service/activity/${activity_id}`, undefined, signal).catch((err) => { throw safeError(err, 'this activity'); }),
         optional(garmin.get(`/activity-service/activity/${activity_id}/workouts`, undefined, signal), 'linked workouts'),
       ]);
       required(activity, 'this activity');
@@ -195,7 +195,7 @@ server.registerTool(
     title: 'Read any Garmin Personal API endpoint',
     description:
       'Advanced: read-only GET of a Garmin Personal API endpoint the other tools do not cover. Use it only when the user explicitly asks for such data; prefer the dedicated tools. ' +
-      "Returns Garmin's raw reply, not minimized: it can include location and other personal details, so quote only what the user asked for. The account owner's identity fields are dropped unless include_raw is true. " +
+      "Returns Garmin's raw reply, not minimized: it can include location and other personal details, so quote only what the user asked for. The account owner's identity fields (names, user ids, e-mail, profile images) are dropped unless include_raw is true; an array entry that held only such fields appears as null, so positions stay. " +
       'Put query parameters in params as strings, never in path. Examples: ' +
       'path /activity-service/activity/activityTypes/simple (valid activity_type keys); ' +
       'path /goal-service/goal/user/effective/weightgoal/{start}/{end}; ' +
@@ -214,7 +214,7 @@ server.registerTool(
   },
   ({ path, params, include_raw }, ctx) =>
     run(async () => {
-      const reply = await garmin.get(path, params, ctx?.mcpReq?.signal).catch((err) => { throw safeError(err, 'data from this endpoint'); });
+      const reply = await garmin.get(path, params, ctx?.mcpReq?.signal).catch((err) => { throw safeError(err, 'this endpoint'); });
       return include_raw ? reply : stripIdentity(reply);
     }),
 );

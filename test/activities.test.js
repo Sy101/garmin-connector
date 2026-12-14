@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
+import { IDENTITY_NAMES, CONTAINER_NAMES, SURVIVOR_NAMES, casings } from './identity-cases.js';
 
 const ENTRY = process.env.GARMIN_ENTRY ?? 'server/index.mjs';
 const PRIVATE = [/zzpriv/i, /47\.3712/, /8\.5417/, /secret\.txt/, /zzid/i];
@@ -25,6 +26,14 @@ const identity = {
   userDisplayName: 'zzid-user', userFullName: 'ZZID User Full', userName: 'zzid-login', email: 'zzid@example.invalid', 'e-mail': 'zzid2@example.invalid',
   participants: [{ userProfilePK: 4243, firstName: 'ZZID First', lastName: 'ZZID Last', nickname: 'zzid-nick', profileImageUrlLarge: 'https://zzid.example/p.png', profileId: 4243, userId: 4243, emailAddress: 'zzid3@example.invalid' }],
 };
+// Every identity name in every casing, every identity container in every casing, and look-alike real data in every casing.
+const identityCasings = Object.fromEntries(IDENTITY_NAMES.flatMap((n) => casings(n).map((k) => [k, `ZZID ${k}`])));
+const containerCasings = Object.fromEntries([...CONTAINER_NAMES, 'ownerDTO', 'userInfoDTO'].flatMap((n) => casings(n).map((k) => [k, n.startsWith('owners') ? [{ id: 4243, fullName: 'ZZID' }] : { id: 4243, fullName: `ZZID ${k}`, profileImageUrlLarge: 'https://zzid.example/c.png', userPro: false }])));
+const SURVIVOR_VALUES = [0, false, [], 'Lakeside loop'];
+const survivorCasings = Object.fromEntries(SURVIVOR_NAMES.flatMap((n) => casings(n)).map((k, i) => [k, SURVIVOR_VALUES[i % SURVIVOR_VALUES.length]]));
+// The review repro: Garmin's lowercase owner block in the activity detail.
+const userInfoDto = { userProfilePk: 4243, displayname: 'zzid-uuid-7d1e', fullname: 'ZZID Lowercase Full', profileImageUrlLarge: 'https://zzid.example/u.png', userPro: false };
+const everyCasing = { ...identityCasings, ...containerCasings, ...survivorCasings };
 // Real activity data whose key names look like identity keys.
 const lookalikes = { displayNameOfCourse: 'Lakeside loop', ownerless: false, nicknameCount: 0, isFavorite: false, laps: [] };
 const jwt = ['e30', Buffer.from(JSON.stringify({ exp: 9e9 })).toString('base64url'), 's'].join('.');
@@ -104,6 +113,7 @@ before(async () => {
     const p = url.pathname;
     let m;
     if (p === '/activitylist-service/activities/search/activities') {
+      if (S.listReply) return send(res, S.listReply());
       if (S.hold) return S.held.push(() => send(res, [200, []]));
       const start = Number(url.searchParams.get('start') ?? 0), limit = Number(url.searchParams.get('limit') ?? 20);
       return send(res, [200, S.list.slice(start, start + limit)]);
@@ -112,6 +122,7 @@ before(async () => {
     if ((m = p.match(/^\/activity-service\/activity\/(\d+)\/workouts$/))) return send(res, S.workouts(m[1]));
     if (p === '/userprofile-service/userprofile/settings') return send(res, S.profile());
     if (p === '/biometric-service/heartRateZones/v2') return send(res, S.zones());
+    if (p === '/identity-service/casings') return send(res, [200, { activityName: "Owner's ride", metadataDTO: { userInfoDto, lapCount: 0 }, ...everyCasing, nested: [{ ...everyCasing }] }]);
     if (p === '/identity-service/x') return send(res, [200, { activityName: "Owner's ride", ...identity, nested: [{ ...identity, ...lookalikes }], ...lookalikes }]);
     if (p === '/x-service/fail') return send(res, [500, 'ZZPRIV upstream body C:\\Users\\zzpriv\\secret.txt']);
     send(res, [200, { path: p, query: Object.fromEntries(url.searchParams) }]);
@@ -434,6 +445,51 @@ test('identity: identity fields do not break paging or the size limit', async ()
   for (const { o } of pages) assert.deepEqual(identityKeysIn(o), []);
 });
 
+test('identity: every casing, every container and the userInfoDto repro are gone; look-alikes in every casing survive', async () => {
+  S.detail = (id) => [200, { ...detail(id), activityName: "Owner's ride", ...everyCasing, metadataDTO: { userInfoDto, lapCount: 0 }, splitSummaries: [{ noOfSplits: 6, ...everyCasing }] }];
+  S.workouts = () => [200, [{ workoutName: 'Tempo', metadataDTO: { userInfoDto }, ...everyCasing }]];
+  const raw = await s.call('get_activity', { activity_id: '5', include_raw: true });
+  const plain = await s.call('get_activity', { activity_id: '5' });
+  const api = await s.call('garmin_api_get', { path: '/identity-service/casings' });
+  for (const [what, r] of [['activity raw', raw], ['activity', plain], ['api get', api]]) assert.doesNotMatch(text(r), /zzid/i, what);
+  const d = body(raw).data;
+  assert.deepEqual(d.activity.metadataDTO, { lapCount: 0 });
+  assert.equal(d.activity.activityName, "Owner's ride");
+  assert.equal(d.activity.splitSummaries[0].noOfSplits, 6);
+  const a = body(api).data;
+  assert.deepEqual(a.metadataDTO, { lapCount: 0 });
+  for (const o of [d.activity, d.activity.splitSummaries[0], d.linked_workouts[0], a, a.nested[0]]) {
+    for (const [k, v] of Object.entries(survivorCasings)) assert.deepEqual(o[k], v, k);
+  }
+  const kept = body(await s.call('garmin_api_get', { path: '/identity-service/casings', include_raw: true })).data;
+  assert.equal(kept.metadataDTO.userInfoDto.fullname, 'ZZID Lowercase Full'); // the explicit boundary
+  assert.equal(kept.user_display_name, 'ZZID user_display_name');
+});
+
+test('descriptions: include_raw says identity is still dropped; null entries in arrays are explained', async () => {
+  const { tools } = await s.list();
+  const ga = tools.find((t) => t.name === 'get_activity');
+  const api = tools.find((t) => t.name === 'garmin_api_get');
+  const gaText = `${ga.description} ${ga.inputSchema.properties.include_raw.description}`;
+  assert.doesNotMatch(gaText, /unfiltered/i, 'include_raw is not unfiltered');
+  assert.doesNotMatch(ga.description, /account fields are left out unless include_raw/i);
+  assert.match(ga.inputSchema.properties.include_raw.description, /identity|name/i);
+  for (const t of [ga, api]) assert.match(`${t.description} ${t.inputSchema.properties.include_raw.description}`, /null/, `${t.name}: null entries explained`);
+});
+
+test('wording: a 404 on the list does not mention an ID; a 403 on one activity reads naturally', async () => {
+  S.listReply = () => [404, ''];
+  const r = await s.call('list_activities', { limit: 5 });
+  assert.ok(r.isError);
+  assert.doesNotMatch(text(r), /\bID\b/);
+  S.listReply = undefined;
+  S.detail = () => [403, ''];
+  const g = await s.call('get_activity', { activity_id: '5' });
+  assert.ok(g.isError);
+  assert.match(text(g), /does not share this activity\b/);
+  assert.doesNotMatch(text(g), /activityId/);
+});
+
 // ---- empty replies -----------------------------------------------------------------------------
 test('empty: a linked-workout reply of {} or [{}, null] is no linked workout', async () => {
   for (const reply of [{}, [{}, null]]) {
@@ -462,11 +518,32 @@ test('empty: zones 404, 204, {} and [] are the same optional-missing answer; an 
   }
 });
 
+test('empty: an array or primitive as the activity or profile is an error, not data without it', async () => {
+  for (const reply of [[200, [1]], [200, [{ activityId: 5 }]], [200, 5]]) {
+    S.detail = () => reply;
+    assert.ok((await s.call('get_activity', { activity_id: '5' })).isError, `activity ${JSON.stringify(reply)}`);
+    S.profile = () => reply;
+    assert.ok((await s.call('get_profile')).isError, `profile ${JSON.stringify(reply)}`);
+  }
+});
+
+test('empty: a primitive optional reply (zones 5, workouts "x") is unreadable: partial with a warning', async () => {
+  S.zones = () => [200, 5];
+  let o = body(await s.call('get_profile'));
+  assert.equal(o.meta.completeness, 'partial');
+  assert.ok(o.meta.warnings.some((w) => /heart rate zones could not be read/i.test(w)));
+  S.workouts = () => [200, '"x"'];
+  o = body(await s.call('get_activity', { activity_id: '5' }));
+  assert.equal(o.meta.completeness, 'partial');
+  assert.ok(o.meta.warnings.some((w) => /linked workouts could not be read/i.test(w)));
+});
+
 // ---- cancellation and logs ---------------------------------------------------------------------
 test('a cancelled call that is still queued never reaches Garmin (transport signal is passed)', async () => {
   body(await s.call('list_activities', { limit: 1 })); // token ready
   S.hold = true;
-  const busy = Array.from({ length: 6 }, () => s.call('list_activities', { activity_type: 'slow' }));
+  // Six distinct requests, so a client that shares identical reads still needs six slots.
+  const busy = Array.from({ length: 6 }, (_, i) => s.call('list_activities', { activity_type: `slow${i}` }));
   for (let i = 0; S.held.length < 6 && i < 200; i++) await tick(10);
   assert.equal(S.held.length, 6, 'six requests occupy every slot');
   s.call('list_activities', { activity_type: 'cancelme' }, 9_001);

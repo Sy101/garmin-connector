@@ -53,6 +53,7 @@ before(async () => {
     if (path.startsWith('/hrv-service/hrv/2026-12-0')) return res.end(JSON.stringify({ hrvSummary: { lastNightAvg: 50 } }));
     if (path.startsWith('/usersummary-service/stats/stress/')) return res.end(JSON.stringify([{ calendarDate: path.split('/').at(-2) }]));
     if (path.startsWith('/wellness-service/wellness/bodyBattery/')) return res.end(JSON.stringify({ values: [[1733036400000, null, 45]] }));
+    if (path === '/userprofile-service/userprofile/settings') return res.end(JSON.stringify({ userData: { weight: 70000 } })); // an object, as Garmin sends
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify([{ activityId: 1, activityName: 'Morning Run', emptyField: null, tags: [] }]));
   }).listen(0, '127.0.0.1');
