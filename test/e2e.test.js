@@ -77,7 +77,7 @@ test('fetches data, drops empty fields, and reuses the token', async () => {
   const r2 = await s.call('get_health_data', { metric: 'sleep', start_date: '2026-12-01', end_date: '2026-12-07' });
   assert.ok(!r1.isError && !r2.isError);
   assert.match(JSON.parse(r1.content[0].text).today, /^\d{4}-\d{2}-\d{2}$/);
-  assert.deepEqual(data(r1), [{ activityId: 1, activityName: 'Morning Run', tags: [] }]);
+  assert.deepEqual(data(r1), [{ activityId: 1, activityName: 'Morning Run' }]); // null dropped; tags [] is not a summary field
   assert.equal(garmin.tokenCalls - before, 1);
   assert.ok(garmin.paths.some((p) => p.includes('startDate=2026-12-01') && p.includes('endDate=2026-12-07')));
   s.stop();
