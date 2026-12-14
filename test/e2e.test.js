@@ -115,11 +115,11 @@ test('once part of a long pull fails, the queued rest is skipped, not sent', asy
   s.stop();
 });
 
-test('long ranges are split into 28-day requests and merged', async () => {
+test('long ranges are split into 28-day requests, one entry per window', async () => {
   const s = startServer('good-key');
   const r = await s.call('get_health_data', { metric: 'stress', start_date: '2026-10-01', end_date: '2026-11-29' });
   assert.ok(!r.isError);
-  assert.equal(data(r).length, 3); // 60 days -> 3 requests, arrays concatenated
+  assert.equal(data(r).length, 3); // 60 days -> 3 requests -> 3 date-ordered window entries
   s.stop();
 });
 
@@ -128,7 +128,7 @@ test('a year of data is fetched in parallel, at most 6 requests at once, in date
   garmin.maxInFlight = 0;
   const r = await s.call('get_health_data', { metric: 'steps', start_date: '2025-12-01', end_date: '2026-11-30' });
   assert.ok(!r.isError, r.content[0].text);
-  const starts = data(r).map((x) => x.calendarDate);
+  const starts = data(r).map((x) => x.data[0].calendarDate);
   assert.equal(starts.length, 14); // 365 days -> 14 chunks of 28
   assert.deepEqual(starts, [...starts].sort());
   assert.equal(garmin.maxInFlight, 6); // 1 if the chunks ran one after another
@@ -153,7 +153,7 @@ test('a busy Garmin (429) is retried a few times, then reported', async () => {
 test('array positions survive compaction', async () => {
   const s = startServer('good-key');
   const r = await s.call('get_health_data', { metric: 'body_battery', start_date: '2026-12-01', end_date: '2026-12-01' });
-  assert.deepEqual(data(r).values, [[1733036400000, null, 45]]);
+  assert.deepEqual(data(r)[0].data.values, [[1733036400000, null, 45]]);
   s.stop();
 });
 
@@ -162,8 +162,8 @@ test('a day without data does not sink the others', async () => {
   const r = await s.call('get_health_data', { metric: 'hrv_detail', start_date: '2026-12-01', end_date: '2026-12-03' });
   assert.ok(!r.isError);
   const d = data(r);
-  assert.equal(d['2026-12-02'] ?? null, null); // the empty day is dropped or null, not an error
-  assert.equal(d['2026-12-03'].hrvSummary.lastNightAvg, 50);
+  assert.deepEqual(d[1], { date: '2026-12-02', status: 'not_found' }); // the 404 day is listed as not_found, not dropped and not an error
+  assert.equal(d[2].data.hrvSummary.lastNightAvg, 50);
   s.stop();
 });
 
