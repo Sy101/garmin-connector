@@ -5,13 +5,16 @@
 // - Only WorkoutExport-*/MetricsExport-* archives, their browser-extracted folders (one level), and loose
 //   workouts.csv / metrics.csv are read, and only for the kind asked for. Tables must match the schema.
 // - A snapshot is one CSV table, identified by a hash of its content: download copies count once.
-// - Rows are matched across snapshots by day + type + title (metrics: day + time + type), keeping same-day multiplicity.
-//   Differences are disputes, never silently resolved by file dates. Two resolutions are allowed:
-//   an additive revision (one version holds every value of the others, e.g. planned -> completed),
-//   and a user-confirmed complete export window for that exact content.
+// - Distinct snapshots are combined only when every one carries the same athlete id, or the user chose the
+//   folder for one athlete (dedicatedFolder). Contradicting athlete ids are a hard conflict either way.
+// - Rows are matched across snapshots by a reliable WorkoutId when every snapshot has one, otherwise by
+//   day + type + title (metrics: day + time + type), keeping same-day multiplicity. Any difference is a
+//   dispute: export order is unknown, and file dates are never used to pick a winner or infer a deletion.
 // - A snapshot is evidence that a completed workout is absent only up to its last completed workout;
 //   an old export is not proof that later sessions never happened.
-import { readdir, lstat, readFile } from 'node:fs/promises';
+// - The athlete may confirm the window of a single Workout Summary (the only snapshot present); that window,
+//   never past today, is the only "reliable" coverage.
+import { readdir, lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readZip, ZipError } from './zip-read.js';
@@ -40,9 +43,9 @@ const NUM = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 // RFC 4180 CSV. Rows whose field count differs from the header are rejected (counted), never shifted.
 // An unterminated quote means a partially written file: the whole table is refused.
-export function parseCsvStrict(text) {
+export function parseCsvStrict(text, { maxRows = Infinity } = {}) {
   const all = [];
-  let row = [], field = '', quoted = false, bad = false, i = 0;
+  let row = [], field = '', quoted = false, bad = false, i = 0, kept = 0;
   if (text.charCodeAt(0) === 0xfeff) i = 1;
   for (; i < text.length; i++) {
     const c = text[i];
@@ -58,11 +61,16 @@ export function parseCsvStrict(text) {
     else if (c === ',') row.push(field), (field = '');
     else if (c === '\n' || c === '\r') {
       if (c === '\r' && text[i + 1] === '\n') i++;
-      row.push(field), all.push({ row, bad }), (row = []), (field = ''), (bad = false);
+      row.push(field);
+      if (row.some((x) => x !== '') && ++kept > maxRows + 1) return { headers: [], rows: [], invalidRows: 0, error: 'too_many_rows' }; // + header
+      all.push({ row, bad }), (row = []), (field = ''), (bad = false);
     } else field += c; // a quote mid-field (5" stem) is just a character
   }
   if (quoted) return { headers: [], rows: [], invalidRows: 0, error: 'unterminated_quote' };
-  if (field || row.length) row.push(field), all.push({ row, bad });
+  if (field || row.length) {
+    row.push(field), all.push({ row, bad });
+    if (row.some((x) => x !== '') && ++kept > maxRows + 1) return { headers: [], rows: [], invalidRows: 0, error: 'too_many_rows' };
+  }
   const lines = all.filter((l) => l.row.some((x) => x !== ''));
   if (!lines.length || lines[0].row.length < 2 || lines[0].bad) return { headers: [], rows: [], invalidRows: 0, error: 'no_header' };
   const headers = lines[0].row.map((h) => h.trim());
@@ -105,17 +113,19 @@ const W_FIELDS = {
   tss: ['tss', 1], if: ['if', 1], energy: ['energy', 1],
   heartrateaverage: ['hr_avg', 1], heartratemax: ['hr_max', 1], poweraverage: ['power_avg', 1], powermax: ['power_max', 1],
   cadenceaverage: ['cadence_avg', 1], cadencemax: ['cadence_max', 1], rpe: ['rpe', 1], feeling: ['feeling', 1],
-  athletecomments: ['athlete_comments'], coachcomments: ['coach_comments'],
+  athletecomments: ['athlete_comments'], coachcomments: ['coach_comments'], workoutid: ['source_id'],
 };
-const ZONE = /^(hr|pwr)zone(\d{1,2})minutes$/;
+const ZONE = /^(hr|pwr)zone([1-9]|10)minutes$/; // zones are numbered from 1; anything else is an unknown column
 const ATHLETE = new Set(['athlete', 'athletename', 'athleteid']);
-const ACTUAL = ['hours', 'distance_m', 'hr_avg', 'power_avg', 'energy']; // evidence a workout was done
+// Evidence a workout was done: a positive duration, distance, energy, heart rate or power. A score alone
+// (TSS, even 0) is an observed score of unknown completion; a zero alone is no evidence.
+const ACTUAL = ['hours', 'distance_m', 'hr_avg', 'power_avg', 'energy'];
 const PLANNED = ['planned_hours', 'planned_distance_m', 'description'];
 
 // Recognises and normalises one CSV table. kind is null (with reason) when it is not a TrainingPeaks export.
-export function parseExportTable(text, { today }) {
-  const t = parseCsvStrict(text);
-  if (t.error) return { kind: null, reason: 'malformed', rows: [] };
+export function parseExportTable(text, { today, maxRows = Infinity }) {
+  const t = parseCsvStrict(text, { maxRows });
+  if (t.error) return { kind: null, reason: t.error === 'too_many_rows' ? t.error : 'malformed', rows: [] };
   const cols = t.headers.map(norm);
   if (new Set(cols).size !== cols.length) return { kind: null, reason: 'malformed', rows: [] };
   const has = (c) => cols.includes(c);
@@ -149,9 +159,9 @@ export function parseExportTable(text, { today }) {
   } else {
     const map = cols.map((c) => (W_FIELDS[c] ? W_FIELDS[c] : ZONE.test(c) ? ['zone'] : c === 'workoutday' || ATHLETE.has(c) ? null : (issues.ignored_columns++, null)));
     for (const r of t.rows) {
-      const d = /^(\d{4})-(\d{2})-(\d{2})(?:[ T][\d:.]+)?$/.exec(r[at('workoutday')].trim()); // a calendar day, taken as written
-      if (!d || !validDay(d[1], d[2], d[3])) { issues.invalid_rows++; continue; }
-      const o = { date: `${d[1]}-${d[2]}-${d[3]}`, title: '', type: '', status: 'unknown', tss: null };
+      const day = r[at('workoutday')].trim();
+      if (!parseWhen(day)) { issues.invalid_rows++; continue; } // validates any time part too
+      const o = { date: day.slice(0, 10), title: '', type: '', status: 'unknown', tss: null }; // a calendar day, taken as written
       let hr = [], pwr = [];
       cols.forEach((c, i) => {
         const f = map[i];
@@ -169,7 +179,7 @@ export function parseExportTable(text, { today }) {
       });
       if (hr.length) o.hr_zone_minutes = Array.from(hr, (x) => x ?? null);
       if (pwr.length) o.power_zone_minutes = Array.from(pwr, (x) => x ?? null);
-      const did = ACTUAL.some((k) => o[k] > 0 || (k.endsWith('avg') && o[k] != null));
+      const did = ACTUAL.some((k) => o[k] > 0);
       if (did) o.status = o.date > today ? 'unknown' : 'completed'; // a "completed" future day is not trusted
       else if (o.tss == null && !o.tss_invalid && PLANNED.some((k) => o[k])) o.status = 'planned';
       for (const k of Object.keys(o)) if (o[k] === '' || (o[k] === null && k !== 'tss')) delete o[k];
@@ -177,23 +187,19 @@ export function parseExportTable(text, { today }) {
       rows.push(o);
     }
   }
-  return { kind, rows, issues, complete: issues.invalid_rows === 0, athletes };
+  const ids = rows.map((r) => r.source_id);
+  const idReliable = kind === 'workouts' && rows.length > 0 && ids.every(Boolean) && new Set(ids).size === ids.length;
+  return { kind, rows, issues, complete: issues.invalid_rows === 0, athletes, idReliable };
 }
 
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 
 // ---------- reconciliation ----------
 
-const keyOf = (kind, r) => (kind === 'metrics' ? `${r.date}|${r.time ?? ''}|${norm(r.type)}` : `${r.date}|${norm(r.type)}|${norm(r.title)}`);
+const keyOf = (kind, r, ids) => (kind === 'metrics' ? `${r.date}|${r.time ?? ''}|${norm(r.type)}` : ids ? `id|${r.source_id}` : `${r.date}|${norm(r.type)}|${norm(r.title)}`);
 const spanKeyOf = (kind, r) => (kind === 'metrics' ? norm(r.type) : '');
 const isDone = (kind, r) => kind === 'metrics' || r.status === 'completed';
 const fp = (r) => JSON.stringify(r);
-// Same session in two exports, compared on what a second athlete could not share.
-const idPrint = (kind, r) => (kind === 'metrics' ? `${r.date}|${norm(r.type)}|${r.value}` : `${r.date}|${norm(r.type)}|${r.hours}|${r.distance_m}|${r.tss}`);
-const IDENTITY_MIN_ROWS = 3;
-
-const covers = (w, d) => w && d >= w.start && d <= w.end;
-const superset = (a, b) => Object.entries(b).every(([k, v]) => k === 'status' || v == null || v === '' || JSON.stringify(a[k]) === JSON.stringify(v));
 
 // Merges intervals [{start,end}], joining overlapping and adjacent ones.
 function union(list) {
@@ -227,72 +233,62 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
     return { ...s, spans, first, last, doneFirst, doneLast };
   });
   const warnings = [];
-  if (snaps.some((s) => !s.table.complete)) warnings.push('incomplete_file');
+  if (snaps.some((s) => s.table.issues.invalid_rows)) warnings.push('invalid_rows');
+  if (snaps.some((s) => s.table.issues.invalid_values)) warnings.push('invalid_values');
 
-  // Athlete boundary: an athlete column that differs, or overlapping exports with nothing in common.
-  let identity = { status: 'single' };
+  // Athlete boundary. Content similarity is never proof: only a shared athlete id or the user's folder choice.
+  let identity;
   const athletes = new Set(snaps.flatMap((s) => [...s.table.athletes]));
   if (snaps.some((s) => s.table.athletes.size > 1)) identity = { status: 'conflict', reason: 'multi_athlete_file' };
-  else if (athletes.size > 1) identity = { status: 'conflict', reason: 'athlete_field_differs' };
-  else {
-    const prints = snaps.map((s) => s.table.rows.filter((r) => isDone(kind, r)).map((r) => [r.date, idPrint(kind, r)]));
-    outer: for (let i = 0; i < snaps.length; i++)
-      for (let j = i + 1; j < snaps.length; j++) {
-        const lo = snaps[i].doneFirst > snaps[j].doneFirst ? snaps[i].doneFirst : snaps[j].doneFirst;
-        const hi = snaps[i].doneLast < snaps[j].doneLast ? snaps[i].doneLast : snaps[j].doneLast;
-        if (!lo || !hi || lo > hi) continue;
-        const a = new Set(prints[i].filter(([d]) => d >= lo && d <= hi).map((x) => x[1]));
-        const b = prints[j].filter(([d]) => d >= lo && d <= hi).map((x) => x[1]);
-        if (a.size >= IDENTITY_MIN_ROWS && new Set(b).size >= IDENTITY_MIN_ROWS && !b.some((x) => a.has(x))) {
-          identity = { status: 'ambiguous', reason: 'disjoint_overlap' };
-          break outer;
-        }
-      }
-  }
+  else if (athletes.size > 1) identity = { status: 'conflict', reason: 'athlete_ids_differ' };
+  else if (snaps.length <= 1) identity = { status: 'single', basis: 'one_snapshot' };
+  else if (snaps.every((s) => s.table.athletes.size === 1)) identity = { status: 'single', basis: 'athlete_id' };
+  else if (dedicatedFolder) identity = { status: 'single', basis: 'dedicated_folder' };
+  else identity = { status: 'ambiguous', reason: 'no_common_athlete_id' };
   const listing = snaps.map((s) => ({
     id: s.id, modified: s.mtime ? localDate(new Date(s.mtime)) : undefined, copies: s.copies, rows: s.table.rows.length,
-    invalid_rows: s.table.issues.invalid_rows, complete: s.table.complete,
+    invalid_rows: s.table.issues.invalid_rows, invalid_values: s.table.issues.invalid_values, complete: s.table.complete,
     observed: s.first ? { first: s.first, last: s.last } : null,
     ...(kind === 'workouts' ? { last_completed: s.doneLast ?? null } : {}),
   }));
-  const blocked = identity.status === 'conflict' || (identity.status === 'ambiguous' && !dedicatedFolder);
-  if (identity.status === 'ambiguous' && dedicatedFolder) warnings.push('disjoint_overlap');
 
-  // Coverage confirmations: scoped to one snapshot's exact content.
-  const byId = new Map(snaps.map((s) => [s.id, s]));
-  const confirmed = new Map();
+  // Coverage confirmation: one Workout Summary, the only snapshot present, exact content. It adds evidence
+  // that rest days inside the window are real; it never settles differences between files.
+  const reliable = [];
   const confirmationResults = confirmations.map((c) => {
-    const s = byId.get(c?.snapshot);
+    const s = snaps.find((x) => x.id === c?.snapshot);
     const reason = !s ? 'unknown_snapshot'
+      : kind !== 'workouts' ? 'not_workout_summary'
+      : snaps.length !== 1 ? 'multiple_snapshots'
       : identity.status !== 'single' ? 'ambiguous_identity'
       : !s.table.complete ? 'incomplete_file'
-      : !isDay(c.start) || !isDay(c.end) || c.start > c.end ? 'invalid_dates'
-      : s.first && (s.first < c.start || s.last > c.end) ? 'contradicts_content'
-      : confirmed.has(s.id) ? 'duplicate' : null;
-    if (!reason) confirmed.set(s.id, { start: c.start, end: c.end });
+      : !isDay(c.start) || !isDay(c.end) || c.start > c.end || c.start > today ? 'invalid_dates'
+      : s.table.rows.some((r) => r.status !== 'planned' && (r.date < c.start || r.date > c.end)) ? 'contradicts_content' // later plans are fine
+      : reliable.length ? 'duplicate' : null;
+    if (!reason) reliable.push({ start: c.start, end: c.end < today ? c.end : today }); // never claims the future
     return { snapshot: c?.snapshot, accepted: !reason, ...(reason ? { reason } : {}) };
   });
-  if (blocked) {
+  if (identity.status !== 'single') {
     return {
       kind, status: 'conflict', action: 'isolate_folder', identity, snapshots: listing, records: [], disputes: [],
       coverage: null, reconciliation: null, confirmations: confirmationResults, warnings,
     };
   }
 
+  const ids = kind === 'workouts' && snaps.every((s) => s.table.idReliable);
   const groups = new Map();
   for (const s of snaps)
     for (const r of s.table.rows) {
-      const k = keyOf(kind, r);
+      const k = keyOf(kind, r, ids);
       const g = groups.get(k) ?? groups.set(k, { r, by: new Map() }).get(k);
       (g.by.get(s.id) ?? g.by.set(s.id, []).get(s.id)).push(r);
     }
   const records = [], disputes = [];
-  const stats = { merged: 0, revised: 0, removed: 0, disputed: 0 };
+  const stats = { merged: 0, disputed: 0 };
   for (const { r: sample, by } of groups.values()) {
     const date = sample.date, sk = spanKeyOf(kind, sample);
     const anyDone = [...by.values()].flat().some((r) => isDone(kind, r));
     const knows = (s) => {
-      if (covers(confirmed.get(s.id), date)) return true;
       const sp = s.spans.get(sk);
       return !!sp && date >= sp.first && date <= ((anyDone ? sp.lastDone : sp.last) ?? '');
     };
@@ -305,20 +301,10 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
       (versions.get(sig) ?? versions.set(sig, { snapshots: [], rows: list }).get(sig)).snapshots.push(s.id);
     }
     const vs = [...versions.values()];
-    const emit = (v, revision) => {
-      const sources = vs.filter((x) => x.rows.length).flatMap((x) => x.snapshots).sort();
-      for (const r of v.rows) records.push({ ...r, sources: revision ? v.snapshots : sources, ...(revision ? { revision } : {}) });
-    };
-    if (vs.length === 1) { emit(vs[0]); if (vs[0].snapshots.length > 1) stats.merged++; continue; }
-    const winners = vs.filter((v) => v.snapshots.some((id) => covers(confirmed.get(id), date)));
-    if (winners.length === 1) {
-      emit(winners[0], 'confirmed_export');
-      winners[0].rows.length ? stats.revised++ : stats.removed++;
+    if (vs.length === 1) {
+      for (const r of vs[0].rows) records.push({ ...r, sources: vs[0].snapshots });
+      if (vs[0].snapshots.length > 1) stats.merged++;
       continue;
-    }
-    if (!winners.length && vs.every((v) => v.rows.length === 1)) {
-      const full = vs.find((v) => vs.every((o) => superset(v.rows[0], o.rows[0])));
-      if (full) { emit(full, 'additive'); stats.revised++; continue; }
     }
     stats.disputed++;
     disputes.push({
@@ -335,21 +321,24 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
   const span = (list) => (list.length ? { first: list[0].date, last: list.at(-1).date, count: list.length } : null);
   const allDays = [...new Set([...records, ...disputes].map((r) => r.date))].sort();
   const inferred = union(snaps.filter((s) => s.doneFirst).map((s) => ({ start: s.doneFirst, end: s.doneLast })));
+  const known = union([...inferred, ...reliable]); // a gap is a day neither inferred nor confirmed
   const coverage = {
     newest_file_modified: snaps.length ? localDate(new Date(Math.max(...snaps.map((s) => s.mtime ?? 0)))) : null,
     observed: allDays.length ? { first: allDays[0], last: allDays.at(-1), days: allDays.length } : null,
-    reliable: union([...confirmed.values()]),
+    reliable,
     inferred,
-    gaps: inferred.slice(1).map((w, i) => ({ start: shiftDate(inferred[i].end, 1), end: shiftDate(w.start, -1) })),
+    gaps: known.slice(1).map((w, i) => ({ start: shiftDate(known[i].end, 1), end: shiftDate(w.start, -1) })),
     disputed_days: [...new Set(disputes.filter((d) => kind === 'metrics' || d.affects_completed).map((d) => d.date))].sort(),
   };
   if (kind === 'workouts') {
     const done = records.filter((r) => r.status === 'completed');
     const planned = records.filter((r) => r.status === 'planned');
     const scored = done.filter((r) => r.tss != null);
+    const observedScores = records.filter((r) => r.status === 'unknown' && r.tss != null && r.date <= today);
     Object.assign(coverage, {
       completed: span(done),
-      scored: { last: scored.at(-1)?.date ?? null, count: scored.length },
+      scored: { last: scored.at(-1)?.date ?? null, count: scored.length }, // completed workouts with TSS
+      observed_scores: { last: observedScores.at(-1)?.date ?? null, count: observedScores.length, days: [...new Set(observedScores.map((r) => r.date))] }, // TSS without completion evidence
       planned: { ...(span(planned) ?? { first: null, last: null, count: 0 }), after_today: planned.filter((r) => r.date > today).length },
       unknown: records.filter((r) => r.status === 'unknown').length,
       unscored_days: [...new Set(done.filter((r) => r.tss == null).map((r) => r.date))],
@@ -372,14 +361,36 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
 
 // ---------- folder store ----------
 
-// Reads exports from one folder on demand. Parsed files are cached in memory by size and modification time;
-// views are rebuilt only when the set of snapshots changes. Call read() on each tool call: it detects
-// additions, edits and removals itself. Returned views are shared: do not mutate them.
+// Reads the listed size plus one byte, never more than max + 1: null if over max, 'changed' if the file grew
+// after it was listed (still being written), so the next call reads it again.
+async function readBounded(path, size, max) {
+  const fh = await open(path, 'r');
+  try {
+    const buf = Buffer.alloc(Math.min(size, max) + 1);
+    let n = 0, r;
+    while (n < buf.length && (r = await fh.read(buf, n, buf.length - n, n)).bytesRead) n += r.bytesRead;
+    return n > max ? null : n > size ? 'changed' : buf.subarray(0, n);
+  } finally {
+    await fh.close();
+  }
+}
+
+// Reads exports from one folder on demand. Parsed files and the last view per kind are cached in memory
+// within maxCacheBytes; files are re-read when size, mtime, ctime or inode change. Call read() on each tool
+// call: it detects additions, edits and removals itself. Calls are serialized. Returned views are shared:
+// do not mutate them.
 export function createExportStore({ dir, limits = {}, dedicatedFolder = false, now = () => new Date() }) {
   const L = { ...EXPORT_LIMITS, ...limits };
-  const files = new Map(); // path -> { key, cost, units, skips }  (insertion order = LRU)
-  let cacheBytes = 0;
-  const last = {}; // kind -> { paths, progress, viewKey, view }
+  const files = new Map(); // path -> { key, kind, cost, units, skips }  (insertion order = LRU)
+  let fileBytes = 0, viewBytes = 0;
+  const last = {}; // kind -> { paths, progress, viewKey, view, cost }
+  const fit = () => { // evict least recently used files, then views, until within budget
+    for (const [p, e] of files) {
+      if (fileBytes + viewBytes <= L.maxCacheBytes) return;
+      files.delete(p), (fileBytes -= e.cost);
+    }
+    for (const st of Object.values(last)) if (fileBytes + viewBytes > L.maxCacheBytes && st.view) (viewBytes -= st.cost), (st.view = null);
+  };
 
   async function discover(kind) {
     if (!dir) return { error: 'folder_missing' };
@@ -390,14 +401,16 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
       return { error: e.code === 'ENOENT' || e.code === 'ENOTDIR' ? 'folder_missing' : 'folder_unreadable' };
     }
     const found = [], skipped = {};
+    const bump = (r) => (skipped[r] = (skipped[r] ?? 0) + 1);
     for (const e of entries) { // withFileTypes does not follow links: a link is neither a file nor a folder
       const m = PREFIX.exec(e.name);
       if (m && kindOf(m[1]) === kind && e.isFile() && /\.zip$/i.test(e.name)) found.push({ path: join(dir, e.name), zip: true });
-      else if (m && kindOf(m[1]) === kind && e.isDirectory()) {
+      else if (m && kindOf(m[1]) === kind && e.isDirectory()) { // extracted by the browser: its own files, one level
         const inner = await readdir(join(dir, e.name), { withFileTypes: true }).catch(() => null);
-        const csvs = inner?.filter((f) => f.isFile() && /\.csv$/i.test(f.name)) ?? [];
-        if (!inner) skipped.unreadable = (skipped.unreadable ?? 0) + 1;
-        else if (csvs.length > L.maxEntries) skipped.too_many_entries = (skipped.too_many_entries ?? 0) + 1;
+        const csvs = inner?.filter((f) => f.isFile() && LOOSE_CSV.test(f.name)) ?? [];
+        if (!inner) bump('unreadable');
+        else if (inner.length > L.maxEntries) bump('too_many_entries');
+        else if (!csvs.length) bump('unrecognized');
         else for (const f of csvs) found.push({ path: join(dir, e.name, f.name), zip: false });
       } else if (e.isFile()) {
         const c = LOOSE_CSV.exec(e.name);
@@ -407,7 +420,7 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
     const out = [];
     for (const f of found) {
       const s = await lstat(f.path).catch(() => null);
-      if (!s?.isFile()) { if (s === null) skipped.unreadable = (skipped.unreadable ?? 0) + 1; continue; }
+      if (!s?.isFile()) { if (s === null) bump('unreadable'); continue; }
       out.push({ ...f, size: s.size, mtime: s.mtimeMs, stamp: `${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.ino}` });
     }
     // newest first, so limits keep the most recent exports; ties by path for a stable order
@@ -423,35 +436,31 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
       return hit;
     }
     const entry = { key, kind, cost: 0, units: [], skips: [] };
-    if (f.size > L.maxFileBytes || (!f.zip && f.size > L.maxEntryBytes)) entry.skips.push('too_large');
+    const max = f.zip ? L.maxFileBytes : Math.min(L.maxFileBytes, L.maxEntryBytes);
+    const buf = await readBounded(f.path, f.size, max).catch(() => undefined);
+    let texts = [];
+    if (buf === undefined) entry.skips.push('unreadable');
+    else if (buf === 'changed') return { ...entry, key: null, skips: ['changing'] }; // not cached
+    else if (buf === null) entry.skips.push('too_large');
+    else if (!f.zip) texts = [buf.toString('utf8')];
     else {
-      const buf = await readFile(f.path).catch(() => null);
-      let texts = [];
-      if (!buf) entry.skips.push('unreadable');
-      else if (!f.zip) texts = [buf.toString('utf8')];
-      else {
-        try {
-          const want = (n) => /\.csv$/i.test(n) && !n.startsWith('__MACOSX/') && n.split('/').length <= 2;
-          texts = readZip(buf, { want, maxEntries: L.maxEntries, maxEntryBytes: L.maxEntryBytes, maxTotalBytes: L.maxArchiveBytes }).map((x) => x.data.toString('utf8'));
-        } catch (e) {
-          if (!(e instanceof ZipError)) throw e;
-          entry.skips.push(e.code === 'too_large' || e.code === 'too_many_entries' ? e.code : e.code === 'corrupt' ? 'corrupt' : 'unsupported');
-        }
-      }
-      for (const text of texts) {
-        const table = parseExportTable(text, { today });
-        if (!table.kind) entry.skips.push(table.reason);
-        else entry.units.push({ id: hash(text).slice(0, 16), table }), (entry.cost += text.length * 3 + 256);
+      try {
+        const want = (n) => !n.startsWith('__MACOSX/') && n.split('/').length <= 2 && LOOSE_CSV.test(n.split('/').pop());
+        texts = readZip(buf, { want, maxEntries: L.maxEntries, maxEntryBytes: L.maxEntryBytes, maxTotalBytes: L.maxArchiveBytes }).map((x) => x.data.toString('utf8'));
+        if (!texts.length) entry.skips.push('unrecognized');
+      } catch (e) {
+        if (!(e instanceof ZipError)) throw e;
+        entry.skips.push(e.code === 'too_large' || e.code === 'too_many_entries' || e.code === 'corrupt' ? e.code : 'unsupported');
       }
     }
-    if (hit) cacheBytes -= hit.cost, files.delete(f.path);
-    if (entry.cost <= L.maxCacheBytes) {
-      files.set(f.path, entry), (cacheBytes += entry.cost);
-      for (const [p, e] of files) {
-        if (cacheBytes <= L.maxCacheBytes) break;
-        files.delete(p), (cacheBytes -= e.cost);
-      }
+    for (const text of texts) {
+      const table = parseExportTable(text, { today, maxRows: L.maxRows });
+      const cost = text.length * 3 + 256; // shortcut: estimated, not measured heap; measure if limits get tight
+      if (!table.kind) entry.skips.push(table.reason);
+      else entry.units.push({ id: hash(text).slice(0, 16), table, cost }), (entry.cost += cost);
     }
+    if (hit) files.delete(f.path), (fileBytes -= hit.cost);
+    if (entry.cost <= L.maxCacheBytes) files.set(f.path, entry), (fileBytes += entry.cost), fit();
     return entry;
   }
 
@@ -465,11 +474,14 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
     let list = found.files;
     if (list.length > L.maxFiles) list.slice(L.maxFiles).forEach(() => bump('file_limit')), (list = list.slice(0, L.maxFiles)), hits.add('files');
     const snaps = new Map(), paths = new Map();
-    let bytes = 0, rows = 0;
+    let bytes = 0, rows = 0, cost = 0;
     for (const f of list) {
-      if ((bytes += f.size) > L.maxScanBytes) { bump('scan_limit'), hits.add('bytes'); continue; }
+      if (f.size > (f.zip ? L.maxFileBytes : Math.min(L.maxFileBytes, L.maxEntryBytes))) { bump('too_large'); continue; } // costs no budget
+      if (bytes + f.size > L.maxScanBytes) { bump('scan_limit'), hits.add('bytes'); continue; } // a smaller later file may still fit
+      bytes += f.size;
       const entry = await load(f, today, kind);
       entry.skips.forEach(bump);
+      if (entry.skips.includes('too_many_rows')) hits.add('rows');
       paths.set(f.path, entry.units.map((u) => u.id).join());
       for (const u of entry.units) {
         if (u.table.kind !== kind) { bump('wrong_kind'); continue; }
@@ -477,26 +489,26 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
         const s = snaps.get(u.id);
         if (s) { s.copies++, (s.mtime = Math.max(s.mtime, f.mtime)); continue; }
         if (rows + u.table.rows.length > L.maxRows) { bump('row_limit'), hits.add('rows'); continue; }
-        rows += u.table.rows.length;
+        rows += u.table.rows.length, (cost += u.cost);
         snaps.set(u.id, { id: u.id, table: u.table, copies: 1, mtime: f.mtime });
       }
     }
     const present = new Set(found.files.map((f) => f.path));
-    for (const [p, e] of files) if (e.kind === kind && !present.has(p)) files.delete(p), (cacheBytes -= e.cost); // file gone
+    for (const [p, e] of files) if (e.kind === kind && !present.has(p)) files.delete(p), (fileBytes -= e.cost); // file gone
     const state = last[kind];
     const viewKey = JSON.stringify([today, only, [...snaps.values()].map((s) => [s.id, s.copies, s.mtime]).sort(), skipped, [...hits], confirmations, dedicatedFolder]);
-    let core = state?.viewKey === viewKey ? state.view : null;
+    let core = !only && state?.viewKey === viewKey ? state.view : null;
     if (!core) {
       if (!snaps.size) {
         core = { ...base, status: Object.keys(skipped).length ? 'partial' : 'none', ...(only ? { reason: 'snapshot_not_found' } : {}) };
       } else {
-        const r = reconcileExports(kind, [...snaps.values()], { today, confirmations, dedicatedFolder: dedicatedFolder || !!only });
-        const partial = Object.keys(skipped).length || hits.size || r.warnings.includes('incomplete_file');
+        const r = reconcileExports(kind, [...snaps.values()], { today, confirmations, dedicatedFolder });
+        const partial = Object.keys(skipped).length || hits.size || r.warnings.includes('invalid_rows');
         core = { ...base, ...r, today, status: r.status === 'ok' && partial ? 'partial' : r.status };
       }
       core.skipped = skipped, (core.limits_hit = [...hits]);
     }
-    if (only) return core; // single-snapshot reads leave change tracking alone
+    if (only) return core; // single-snapshot reads leave change tracking and the retained view alone
     const progress = kind === 'workouts' ? core.coverage?.completed?.last : core.coverage?.observed?.last;
     const prev = state?.paths ?? new Map();
     const changes = {
@@ -505,13 +517,18 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
       removed: [...prev.keys()].filter((p) => !paths.has(p)).length,
       coverage_advanced: !!progress && (!state?.progress || progress > state.progress),
     };
-    last[kind] = { paths, progress: progress ?? state?.progress, viewKey, view: core };
+    if (state?.view) viewBytes -= state.cost;
+    const keep = cost + 1024 <= L.maxCacheBytes; // the view holds about one copy of its snapshots' rows
+    last[kind] = { paths, progress: progress ?? state?.progress, viewKey, view: keep ? core : null, cost: cost + 1024 };
+    if (keep) (viewBytes += cost + 1024), fit();
     return { ...core, changes };
   }
 
+  let queue = Promise.resolve();
+  const serial = (fn) => (queue = queue.then(fn, fn)); // one read at a time keeps cache and change tracking consistent
   return {
-    read: (kind, opts) => view(kind, opts),
-    readSnapshot: (kind, id) => view(kind, { only: id }),
-    stats: () => ({ cacheBytes, files: files.size }),
+    read: (kind, opts) => serial(() => view(kind, opts)),
+    readSnapshot: (kind, id) => serial(() => view(kind, { only: id })),
+    stats: () => ({ cacheBytes: fileBytes + viewBytes, viewBytes, files: files.size }),
   };
 }

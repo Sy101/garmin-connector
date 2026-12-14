@@ -16,7 +16,7 @@ export function readZip(buf, { want = () => true, maxEntries = 64, maxEntryBytes
   const u16 = (o) => (o + 2 <= b.length ? b.readUInt16LE(o) : fail('corrupt'));
   const u32 = (o) => (o + 4 <= b.length ? b.readUInt32LE(o) : fail('corrupt'));
   let eocd = -1;
-  for (let o = b.length - 22; o >= Math.max(0, b.length - 22 - 0xffff); o--) if (b.readUInt32LE(o) === 0x06054b50) { eocd = o; break; }
+  for (let o = b.length - 22; o >= Math.max(0, b.length - 22 - 0xffff); o--) if (b.readUInt32LE(o) === 0x06054b50 && o + 22 + b.readUInt16LE(o + 20) === b.length) { eocd = o; break; } // its comment must end the file
   if (eocd < 0) fail('corrupt');
   const count = u16(eocd + 10), cdOffset = u32(eocd + 16);
   if (count === 0xffff || cdOffset === 0xffffffff) fail('unsupported'); // ZIP64
