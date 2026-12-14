@@ -38,7 +38,7 @@ const FETCH_PROBLEMS = {
 const fail = (reason) => Object.assign(new UserError(FETCH_PROBLEMS[reason]), { reason });
 
 // WHATWG URL already turns 0x7f.1, 2130706433 etc. into 127.x; IPv4-mapped IPv6 arrives as [::ffff:7f00:1].
-const LOOPBACK = /^(localhost\.?|127(\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\]|\[::ffff:(7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\])$/i;
+const LOOPBACK = /^(([a-z0-9-]+\.)*localhost\.?|127(\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\]|\[::ffff:(7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\])$/i;
 
 // The documented form is a webcal:// link from Settings > Account > Calendar; webcal(s) becomes https. The host is not
 // restricted because TrainingPeaks does not document it. Plain HTTP is allowed only for loopback with the test opt-in.
@@ -96,10 +96,12 @@ export async function fetchCalendarText(url, { allowLoopback = false, timeoutMs 
         url = next.url;
         continue;
       }
-      if ([400, 401, 403, 404, 410].includes(res.status)) throw fail('rejected');
-      if (res.status === 429 || res.status >= 500) throw fail('busy');
-      if (!res.ok) throw fail('http_error');
-      if (Number(res.headers.get('content-length')) > maxBytes) throw fail('too_large');
+      const refuse = [400, 401, 403, 404, 410].includes(res.status) ? 'rejected' : res.status === 429 || res.status >= 500 ? 'busy' : !res.ok ? 'http_error'
+        : Number(res.headers.get('content-length')) > maxBytes ? 'too_large' : null;
+      if (refuse) {
+        await res.body?.cancel().catch(() => {}); // release the connection
+        throw fail(refuse);
+      }
       const chunks = [];
       let n = 0;
       for await (const c of res.body ?? []) {
@@ -150,18 +152,18 @@ function wallIn(ms, zone) {
 }
 const show = (wall) => { const s = new Date(wall).toISOString(); return { date: s.slice(0, 10), time: s.slice(11, 16) }; };
 
+// libical, Mozilla and Citadel write IANA names behind these prefixes, e.g. /freeassociation.sourceforge.net/Tzfile/Europe/Zurich.
+const VENDOR_PREFIX = /^\/(freeassociation\.sourceforge\.net\/(Tzfile\/)?|mozilla\.org\/[^/]+\/|softwarestudio\.org\/(Olson_[^/]+|Tzfile)\/|citadel\.org\/[^/]+\/)/i;
 const ianaCache = new Map();
-// An IANA name, possibly behind a vendor prefix such as /example.org/Tzfile/Europe/Zurich. Windows names are not guessed.
+// The whole TZID, or the part after a listed vendor prefix, must be an IANA name; a label merely ending in one is not. Windows names are not guessed.
 function ianaZone(tzid) {
   if (!ianaCache.has(tzid)) {
-    const parts = tzid.split('/');
+    const name = tzid.replace(VENDOR_PREFIX, '');
     let found;
-    for (let i = 0; i < parts.length && !found; i++) {
-      const c = parts.slice(i).join('/');
-      try {
-        if (c) found = new Intl.DateTimeFormat('en-US', { timeZone: c }).resolvedOptions().timeZone && c;
-      } catch {}
-    }
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: name });
+      found = name;
+    } catch {}
     ianaCache.set(tzid, found);
   }
   return ianaCache.get(tzid);
@@ -187,12 +189,12 @@ function resolve(t, zone, fixedZones) {
     const { ms, time_note } = wallToInstant(t.wallMs, iana);
     return at(ms, time_note && { time_note });
   }
-  const fixed = fixedZones.get(t.tzid);
-  if (fixed?.size === 1) return at(t.wallMs - [...fixed][0]);
+  if (fixedZones.has(t.tzid)) return at(t.wallMs - fixedZones.get(t.tzid));
   return { ...show(t.wallMs), timing: 'unknown_zone', wall: t.wallMs, tzid: t.tzid };
 }
 
-const offsetMs = (v) => { const m = /^([+-])(\d{2})(\d{2})(\d{2})?$/.exec(v.trim()); return m ? (m[1] === '-' ? -1 : 1) * ((+m[2] * 60 + +m[3]) * 60 + +(m[4] ?? 0)) * 1000 : NaN; };
+// RFC 5545 UTC-OFFSET: +hhmm[ss], hours 00-23, minutes and seconds 00-59. Anything else is NaN and never used.
+const offsetMs = (v) => { const m = /^([+-])([01]\d|2[0-3])([0-5]\d)([0-5]\d)?$/.exec(v.trim()); return m ? (m[1] === '-' ? -1 : 1) * ((+m[2] * 60 + +m[3]) * 60 + +(m[4] ?? 0)) * 1000 : NaN; };
 function durationMs(v) {
   const m = /^\+?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(v.trim());
   return m ? ((((+(m[1] ?? 0) * 7 + +(m[2] ?? 0)) * 24 + +(m[3] ?? 0)) * 60 + +(m[4] ?? 0)) * 60 + +(m[5] ?? 0)) * 1000 : NaN;
@@ -230,7 +232,8 @@ export function parseIcs(text, { zone = localZone() } = {}) {
         if (ev) truncated++; // a VEVENT that never ended
         ev = { _i: raw.length + truncated };
       }
-      if (c === 'VTIMEZONE') tz = { id: undefined, offsets: new Set() };
+      if (c === 'VTIMEZONE') tz = { id: undefined, observances: [] };
+      if ((c === 'STANDARD' || c === 'DAYLIGHT') && tz && stack.at(-1) === 'VTIMEZONE') tz.observances.push({ from: NaN, to: NaN });
       stack.push(c);
       continue;
     }
@@ -239,7 +242,11 @@ export function parseIcs(text, { zone = localZone() } = {}) {
       if (at < 0) continue;
       const closed = stack.splice(at);
       if (closed.includes('VEVENT') && ev) (c === 'VEVENT' ? raw.push(ev) : truncated++), (ev = null);
-      if (c === 'VTIMEZONE' && tz?.id) fixedZones.set(tz.id, tz.offsets);
+      if (c === 'VTIMEZONE' && tz?.id) { // a fixed offset only if every observance has the same valid FROM and TO; else the zone stays unknown
+        const all = new Set(tz.observances.flatMap((o) => [o.from, o.to]));
+        const [only] = all;
+        if (all.size === 1 && Number.isFinite(only)) fixedZones.set(tz.id, only);
+      }
       if (c === 'VTIMEZONE') tz = null;
       if (c === 'VCALENDAR') ended = true;
       continue;
@@ -250,7 +257,7 @@ export function parseIcs(text, { zone = localZone() } = {}) {
       else ev[p.name] = p; // VALARM and other nested components are never read: alarm text is not the workout's
     } else if (top === 'VCALENDAR' && p.name === 'METHOD') cancelAll = p.value.trim().toUpperCase() === 'CANCEL'; // RFC 5546: every entry is a cancellation
     else if (top === 'VTIMEZONE' && tz && p.name === 'TZID') tz.id = p.value.trim();
-    else if ((top === 'STANDARD' || top === 'DAYLIGHT') && tz && p.name === 'TZOFFSETTO') tz.offsets.add(offsetMs(p.value));
+    else if ((top === 'STANDARD' || top === 'DAYLIGHT') && tz?.observances.length && (p.name === 'TZOFFSETTO' || p.name === 'TZOFFSETFROM')) tz.observances.at(-1)[p.name === 'TZOFFSETTO' ? 'to' : 'from'] = offsetMs(p.value);
   }
   if (ev) truncated++;
 
@@ -270,7 +277,7 @@ export function parseIcs(text, { zone = localZone() } = {}) {
   }
   const entries = [...byKey.values()];
   // shortcut: an override or EXDATE matches the first occurrence by its literal value; equal instants written differently are missed.
-  const replaced = new Set(entries.filter((e) => e['RECURRENCE-ID']).map((e) => `${e.UID?.value.trim()}\u0000${e['RECURRENCE-ID'].value.trim()}`));
+  const replaced = new Set(entries.filter((e) => e['RECURRENCE-ID'] && e.UID).map((e) => `${e.UID.value.trim()}\u0000${e['RECURRENCE-ID'].value.trim()}`));
 
   const events = [], cancelledDates = [], series = [];
   for (const e of entries) {
@@ -282,7 +289,7 @@ export function parseIcs(text, { zone = localZone() } = {}) {
     const repeats = !!(e.RRULE || e.RDATE);
     if (repeats) stats.recurrence_not_expanded++, series.push(start.date); // counted even when its first date is replaced or excluded below
     const first = e.DTSTART.value.trim();
-    if (repeats && (replaced.has(`${e.UID?.value.trim()}\u0000${first}`) || e.EXDATE?.includes(first))) continue; // shown by its override, or excluded
+    if (repeats && ((e.UID && replaced.has(`${e.UID.value.trim()}\u0000${first}`)) || e.EXDATE?.includes(first))) continue; // shown by its override, or excluded
     const out = { date: start.date, time: start.time, timing: start.timing, time_note: start.time_note };
     if (start.timing === 'unknown_zone') stats.unknown_zone++;
     addEnd(out, e, start, zone, fixedZones);
@@ -307,7 +314,7 @@ function warnings({ stats, complete }, events, repeating) {
     !complete && 'The calendar feed looked incomplete (cut off), so some entries may be missing. Try again later.',
     stats.skipped && `${stats.skipped} calendar entries could not be read and were left out.`,
     unknown && `${unknown} entries use a time zone this extension cannot read; their times are shown as written in the feed.`,
-    repeating && `${repeating} repeating entries are not expanded: only first dates and moved dates are listed, so other repeats may be missing.`,
+    repeating && `${repeating} repeating entries are not expanded: only first dates and moved dates are listed, so other repeats may be missing (a series that has already ended still counts here).`,
   ].filter(Boolean);
 }
 
@@ -337,7 +344,7 @@ export function selectPlanned(parsed, { start, end, today, offset = 0, retrieved
     retrieved_at: retrievedAt,
     feed_delay: FEED_DELAY,
     local_time_zone: parsed.zone,
-    completeness: !covered && !inRange.length ? 'unavailable' : missing.length || !parsed.complete || repeating ? 'partial' : inRange.length ? 'complete' : 'empty',
+    completeness: !covered && !inRange.length ? 'unavailable' : missing.length || !parsed.complete || repeating || parsed.stats.skipped ? 'partial' : inRange.length ? 'complete' : 'empty',
     ...(missing.length && { missing_windows: missing }),
     ...(cancelled && { cancelled }),
     ...(repeating && { recurrence_not_expanded: repeating }),

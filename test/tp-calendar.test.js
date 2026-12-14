@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { parseIcs, validateCalendarLink, selectPlanned, FEED_WINDOW, calendarLinkState, probeCalendar } from '../src/tp-calendar.js';
+import { parseIcs, validateCalendarLink, selectPlanned, FEED_WINDOW, calendarLinkState, probeCalendar, fetchCalendarText } from '../src/tp-calendar.js';
 
 const cal = (...lines) => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//test//EN', ...lines, 'END:VCALENDAR'].join('\r\n');
 const ev = (uid, ...lines) => ['BEGIN:VEVENT', `UID:${uid}`, 'DTSTAMP:20261201T000000Z', ...lines, 'END:VEVENT'];
@@ -365,5 +365,91 @@ test('(e) a valid IANA TZID wins over a one-offset VTIMEZONE of the same name', 
 test('(f) IPv4-mapped IPv6 loopback and a trailing-dot localhost count as loopback', () => {
   for (const raw of [`https://[::ffff:127.0.0.1]/${SECRET}`, `https://[::ffff:7f00:1]/${SECRET}`, `https://localhost./${SECRET}`, `https://LOCALHOST/${SECRET}`]) {
     assert.equal(validateCalendarLink(raw).problem, 'loopback', raw);
+  }
+});
+
+// --- fix round 2 ---
+
+const vtz = (id, ...blocks) => ['BEGIN:VTIMEZONE', `TZID:${id}`, ...blocks.flatMap(([kind, from, to]) =>
+  [`BEGIN:${kind}`, 'DTSTART:19700101T000000', ...(from === undefined ? [] : [`TZOFFSETFROM:${from}`]), ...(to === undefined ? [] : [`TZOFFSETTO:${to}`]), `END:${kind}`]), 'END:VTIMEZONE'];
+
+test('(1) a malformed VTIMEZONE offset never throws; the event keeps its written time as unknown_zone', () => {
+  const bad = ['garbage', '', '+2500', '+0060', '+01', '0100', '+01000', undefined];
+  for (const v of bad) {
+    for (const block of [['STANDARD', '-0400', v], ['STANDARD', v, '-0400'], ['DAYLIGHT', v, v]]) {
+      const text = cal(...vtz('Custom/X', block), ...ev('a', 'DTSTART;TZID=Custom/X:20261215T080000', 'DTEND;TZID=Custom/X:20261215T090000'));
+      let p;
+      assert.doesNotThrow(() => { p = parseIcs(text, { zone: 'UTC' }); }, JSON.stringify(block));
+      assert.deepEqual(pick(p.events[0]), { date: '2026-12-15', time: '08:00', timing: 'unknown_zone' }, JSON.stringify(block));
+    }
+  }
+  const none = parseIcs(cal('BEGIN:VTIMEZONE', 'TZID:Custom/X', 'END:VTIMEZONE', ...ev('a', 'DTSTART;TZID=Custom/X:20261215T080000')), { zone: 'UTC' });
+  assert.equal(none.events[0].timing, 'unknown_zone');
+});
+
+test('(2) a non-IANA VTIMEZONE is a fixed offset only when every FROM and TO is the same', () => {
+  const at = (...blocks) => pick(one(cal(...vtz('Custom/Y', ...blocks), ...ev('a', 'DTSTART;TZID=Custom/Y:20260715T080000')), 'UTC'));
+  assert.deepEqual(at(['STANDARD', '-0400', '-0500']), { date: '2026-07-15', time: '08:00', timing: 'unknown_zone' });
+  assert.deepEqual(at(['STANDARD', '-0500', '-0500'], ['DAYLIGHT', '-0500', '-0400']), { date: '2026-07-15', time: '08:00', timing: 'unknown_zone' });
+  assert.deepEqual(at(['STANDARD', '-0500', '-0500']), { date: '2026-07-15', time: '13:00', timing: 'zoned' });
+  assert.deepEqual(at(['STANDARD', '+0530', '+0530'], ['STANDARD', '+0530', '+0530']), { date: '2026-07-15', time: '02:30', timing: 'zoned' });
+  assert.deepEqual(at(['STANDARD', undefined, '-0500']), { date: '2026-07-15', time: '08:00', timing: 'unknown_zone' }); // FROM missing
+});
+
+test('(3) only a whole IANA name or one behind a listed vendor prefix resolves', () => {
+  const t = (tzid) => pick(one(cal(...ev('a', `DTSTART;TZID=${tzid}:20261215T080000`)), 'UTC'));
+  for (const tzid of ['Bogus/EST', 'Custom/GB', 'My/Europe/Zurich', '/example.org/Europe/Zurich', 'Zurich']) {
+    assert.deepEqual(t(tzid), { date: '2026-12-15', time: '08:00', timing: 'unknown_zone' }, tzid);
+  }
+  for (const tzid of ['Europe/Zurich', '/freeassociation.sourceforge.net/Tzfile/Europe/Zurich', '/freeassociation.sourceforge.net/Europe/Zurich',
+    '/mozilla.org/20070129_1/Europe/Zurich', '/softwarestudio.org/Olson_20011030_5/Europe/Zurich', '/citadel.org/20190914_1/Europe/Zurich']) {
+    assert.deepEqual(t(tzid), { date: '2026-12-15', time: '07:00', timing: 'zoned' }, tzid); // CET, UTC+1
+  }
+  assert.deepEqual(t('EST'), { date: '2026-12-15', time: '13:00', timing: 'zoned' }); // a whole legacy IANA name is still a known zone
+});
+
+test('(4) unreadable entries make an empty-looking range partial; none keeps it empty', () => {
+  let r = selectPlanned(parsed(ev('bad', 'DTSTART:20261340', 'SUMMARY:x')), { start: TODAY, end: '2026-12-20', today: TODAY });
+  assert.equal(r.meta.skipped, 1);
+  assert.equal(r.meta.completeness, 'partial');
+  r = selectPlanned(parsed(ev('bad', 'DTSTART:20261340'), ev('ok', 'DTSTART:20261215', 'SUMMARY:ok')), { start: TODAY, end: '2026-12-20', today: TODAY });
+  assert.equal(r.meta.completeness, 'partial');
+  r = selectPlanned(parsed(ev('ok', 'DTSTART:20261215', 'SUMMARY:ok')), { start: '2026-12-16', end: '2026-12-16', today: TODAY });
+  assert.equal(r.meta.completeness, 'empty');
+});
+
+test('(5) localhost subdomains are loopback, with or without a trailing dot, any case', () => {
+  for (const raw of [`https://sub.localhost/${SECRET}.ics`, `https://a.b.LOCALHOST./${SECRET}.ics`, `webcal://x.localhost/${SECRET}.ics`]) {
+    assert.equal(validateCalendarLink(raw).problem, 'loopback', raw);
+  }
+  assert.equal(validateCalendarLink('https://localhost.example.com/a.ics').ok, true); // only the localhost TLD, not a name containing it
+  assert.equal(validateCalendarLink('https://notlocalhost/a.ics').ok, true);
+});
+
+test('(6) an override or EXDATE on a UID-less entry never suppresses another UID-less entry', () => {
+  const noUid = (...l) => ['BEGIN:VEVENT', ...l, 'END:VEVENT'];
+  let p = parseIcs(cal(...noUid('DTSTART:20261215T060000Z', 'RRULE:FREQ=WEEKLY', 'SUMMARY:A'), ...noUid('RECURRENCE-ID:20261215T060000Z', 'DTSTART:20261216T060000Z', 'SUMMARY:B')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['A', 'B']);
+  p = parseIcs(cal(...noUid('DTSTART:20261215T060000Z', 'RRULE:FREQ=WEEKLY', 'EXDATE:20261215T070000Z', 'SUMMARY:A'), ...noUid('DTSTART:20261215T070000Z', 'RRULE:FREQ=WEEKLY', 'SUMMARY:C')), { zone: 'UTC' });
+  assert.deepEqual(p.events.map((e) => e.title), ['A', 'C']);
+});
+
+test('(7) refused responses release their connection', async () => {
+  const closed = [];
+  const srv = createServer((req, res) => {
+    res.on('close', () => closed.push(req.url));
+    if (req.url === '/reject') { res.writeHead(400); res.write('x'.repeat(1000)); } // never ends
+    else { res.writeHead(200, { 'content-length': '10000000' }); res.write('BEGIN:VCALENDAR\r\n'); } // claims too much, never ends
+  }).listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    await assert.rejects(fetchCalendarText(`${base}/reject`, { allowLoopback: true }), (e) => e.reason === 'rejected');
+    await assert.rejects(fetchCalendarText(`${base}/big`, { allowLoopback: true, maxBytes: 1000 }), (e) => e.reason === 'too_large');
+    for (let i = 0; i < 50 && closed.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(closed.sort(), ['/big', '/reject']);
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
   }
 });
