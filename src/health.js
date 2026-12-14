@@ -12,7 +12,6 @@ export const CHUNK_DAYS = 28; // smallest per-request window reported for Garmin
 export const MAX_RANGE_DAYS = 366;
 const DEFAULT_DAYS = 7;
 const MAX_REPLY = 80_000; // shared run()'s limit for the whole JSON text, `today` and meta included
-const MAX_ENTRY = 70_000; // one window or day larger than this cannot be sent beside the rest of the reply and its meta
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 // Range endpoints take a start and end date in one call.
@@ -39,14 +38,14 @@ export const DAY_METRICS = {
 };
 
 // Account identifiers and locations are not health data; they are dropped before anything is returned.
-const PRIVATE_KEY = /^(user(Profile)?(PK|Id|Number)|userName|profileId|owner\w*|displayName|fullName|firstName|lastName|e?mail(Address)?|emailAddress|uuid|locationName|profileImage\w*)$|latitude|longitude/i;
+const PRIVATE_KEY = /^(user(Profile)?(PK|Id|Number)|user(Name|DisplayName|FullName)|profileId|owner\w*|displayName|fullName|firstName|lastName|nickname|e?mail(Address)?|birthDate|dateOfBirth|gender|uuid|locationName|profileImage\w*)$|latitude|longitude/i;
 
 // Default span: the last min(7, cap) days ending at end_date (default today).
 export function resolveDays(metric, start_date, end_date, today = localDate(new Date())) {
   const cap = DAY_METRICS[metric]?.maxDays ?? MAX_RANGE_DAYS;
   const end = end_date ?? today;
   const start = start_date ?? shiftDate(end, 1 - Math.min(DEFAULT_DAYS, cap));
-  if (start > end) throw new UserError('start_date is after end_date.');
+  if (start > end) throw new UserError(end_date ? 'start_date is after end_date.' : `start_date is after today (${end}); there is no data for future days yet.`);
   const days = daysBetween(start, end, cap);
   if (days.length > cap) throw new UserError(`${metric} allows at most ${cap} days per request; ask for ${start} to ${shiftDate(start, cap - 1)} or fewer days.`);
   return days;
@@ -80,7 +79,7 @@ const LEGACY = [
 function kind(err) {
   if (err === SKIP) return 'skipped';
   const code = err?.code ?? (typeof err?.message === 'string' ? LEGACY.find(([re]) => re.test(err.message))?.[1] : undefined);
-  if (KEY_PROBLEM[code] || err?.status === 401) return code in KEY_PROBLEM ? code : 'bad_key';
+  if (Object.hasOwn(KEY_PROBLEM, code) || err?.status === 401) return Object.hasOwn(KEY_PROBLEM, code) ? code : 'bad_key';
   if (code === 'cancelled' || code === 'skipped' || code === 'offline' || code === 'timeout') return code;
   if (err?.status === 404) return 'not_found';
   if (err?.status === 403 || code === 'not_shared') return 'not_shared';
@@ -89,7 +88,7 @@ function kind(err) {
 }
 
 function message(metric, k, err) {
-  if (KEY_PROBLEM[k]) return `${KEY_PROBLEM[k]} ${KEY_FIX}`;
+  if (Object.hasOwn(KEY_PROBLEM, k)) return `${KEY_PROBLEM[k]} ${KEY_FIX}`;
   if (k === 'cancelled') return CANCELLED;
   if (k === 'not_shared') return `Garmin does not share ${metric} through the Personal API.`;
   if (k === 'offline') return 'Could not reach Garmin (no connection). Check the internet connection and try again.';
@@ -100,7 +99,7 @@ function message(metric, k, err) {
   }
   return `Garmin could not provide ${metric} right now${Number.isInteger(err?.status) ? ` (HTTP ${err.status})` : ''}. Try again later or ask for fewer days.`;
 }
-const retryAt = (err) => (Number.isFinite(err?.retryAt) ? new Date(err.retryAt).toISOString() : undefined);
+const retryAt = (err) => (typeof err?.retryAt === 'number' && Math.abs(err.retryAt) <= 8.64e15 ? new Date(err.retryAt).toISOString() : undefined); // Date's range
 
 // `get(path, params, signal)` is the Garmin client's get. Returns { data, meta }; throws a UserError with fixed text
 // when the call is cancelled, the key is the problem, or nothing usable came back.
@@ -128,7 +127,11 @@ export async function healthData(get, { metric, start_date, end_date }, { today,
       try {
         return { value: await get(path, params, stop.signal) };
       } catch (err) {
-        const k = kind(err);
+        // Once we stopped the rest for a sibling's failure (and the caller did not cancel), however the client reports an
+        // aborted request (our reason, code 'cancelled' or an AbortError) it is a skipped part, not a cancellation.
+        const ours = stop.signal.aborted && !signal?.aborted;
+        let k = kind(err);
+        if (ours && (k === 'cancelled' || err?.name === 'AbortError')) k = 'skipped';
         if (k !== 'not_found') stop.abort(SKIP);
         return { k, err };
       }
@@ -137,33 +140,41 @@ export async function healthData(get, { metric, start_date, end_date }, { today,
     signal?.removeEventListener('abort', onAbort);
   }
   if (signal?.aborted || outcomes.some((o) => o.k === 'cancelled')) throw new UserError(CANCELLED);
-  const fatal = outcomes.find((o) => KEY_PROBLEM[o.k]);
+  const fatal = outcomes.find((o) => Object.hasOwn(KEY_PROBLEM, o.k));
   if (fatal) throw new UserError(message(metric, fatal.k));
-  const failed = outcomes.find((o) => o.k && o.k !== 'not_found' && o.k !== 'skipped');
+  // The failure to report: the busy one with the latest retry time if any (so warning and retry_at agree), else the first.
+  const failures = outcomes.filter((o) => o.k && o.k !== 'not_found' && o.k !== 'skipped');
+  const failed = failures.filter((o) => retryAt(o.err)).sort((a, b) => a.err.retryAt - b.err.retryAt).at(-1) ?? failures[0];
   if (failed && !outcomes.some((o) => 'value' in o)) throw new UserError(message(metric, failed.k, failed.err));
 
-  const entries = parts.map(({ key, days: span }, i) => {
+  const entries = parts.map(({ key }, i) => {
     const o = outcomes[i];
     if (!('value' in o)) return { ...key, status: o.k === 'busy' || o.k === 'offline' || o.k === 'timeout' ? 'unavailable' : o.k };
     const v = compact(minimize(o.value));
     if (v === undefined || (Array.isArray(v) && v.every((x) => x === null))) return { ...key, status: 'empty' };
-    const e = { ...key, data: v };
-    const chars = JSON.stringify(e).length;
-    if (chars <= MAX_ENTRY) return e;
-    // Strictly smaller and inside the window, sized from what did not fit; follow it, then continue from the day after.
-    const n = Math.min(span.length - 1, Math.max(1, Math.floor((span.length * MAX_ENTRY) / chars)));
-    return { ...key, status: 'too_large', chars, ...(key.start_date && span.length > 1 && { narrower: { start_date: span[0], end_date: span[n - 1] } }) };
+    return { ...key, data: v };
   });
-
-  const extra = {
-    warnings: failed ? [message(metric, failed.k, failed.err)] : [],
-    retry_at: outcomes.map((o) => retryAt(o.err)).filter(Boolean).sort().at(-1),
+  const extra = { warnings: failed ? [message(metric, failed.k, failed.err)] : [], retry_at: retryAt(failed?.err) };
+  const reply = (data) => {
+    const meta = describe(metric, days, parts, data, extra);
+    return { data, meta, size: JSON.stringify({ today: localDate(new Date()), data, meta }).length };
   };
+  const keyOf = (e) => (e.date ? { date: e.date } : { start_date: e.start_date, end_date: e.end_date });
+  const omit = (e) => ({ ...keyOf(e), status: 'omitted' });
+
+  // too_large only when an entry cannot be sent even as the only data, with its meta, in one reply.
+  entries.forEach((e, i) => {
+    if (!e.data || reply(entries.map((x, j) => (j === i ? x : omit(x)))).size <= MAX_REPLY) return;
+    const span = parts[i].days;
+    const chars = JSON.stringify(e).length;
+    // Strictly smaller and inside the window, sized from what did not fit; follow it, then continue from the day after.
+    const n = Math.min(span.length - 1, Math.max(1, Math.floor((span.length * MAX_REPLY * 0.9) / chars)));
+    entries[i] = { ...keyOf(e), status: 'too_large', chars, ...(e.start_date && span.length > 1 && { narrower: { start_date: span[0], end_date: span[n - 1] } }) };
+  });
   // Whole days or windows only: the most leading entries whose reply, meta included, fits; the rest are omitted.
   for (let kept = entries.length; kept > 0; kept--) {
-    const data = entries.map((e, i) => (i < kept ? e : { ...(e.date ? { date: e.date } : { start_date: e.start_date, end_date: e.end_date }), status: 'omitted' }));
-    const meta = describe(metric, days, parts, data, extra);
-    if (JSON.stringify({ today: localDate(new Date()), data, meta }).length <= MAX_REPLY) return { data, meta };
+    const r = reply(entries.map((e, i) => (i < kept ? e : omit(e))));
+    if (r.size <= MAX_REPLY) return { data: r.data, meta: r.meta };
   }
   throw new UserError(`Too much ${metric} data for one reply. Ask for fewer days at a time.`);
 }
@@ -195,13 +206,14 @@ function describe(metric, days, parts, data, { warnings, retry_at }) {
   });
   const omitted = data.find((e) => e.status === 'omitted');
   const dated = [...present].sort();
+  const completeness = !anyData && !gaps && !omitted ? 'empty' : gaps || omitted || missing.length ? 'partial' : unverified ? undefined : 'complete';
   if (unverified) warnings = [...warnings, `Garmin answered, but which days have ${metric} records was not checked; do not treat a day without a record as zero or rest.`];
   return {
     source: 'garmin',
     metric,
     requested: { start: days[0], end: days.at(-1) },
     ...(dated.length && { observed: { start: dated[0], end: dated.at(-1) } }),
-    completeness: !anyData && !gaps && !omitted ? 'empty' : gaps || omitted || missing.length ? 'partial' : unverified ? undefined : 'complete',
+    ...(completeness && { completeness }),
     ...(missing.length && { missing_dates: missing.sort() }),
     ...(windows.length && { missing_windows: windows }),
     ...(warnings.length && { warnings }),
