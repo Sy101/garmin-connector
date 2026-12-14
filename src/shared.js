@@ -20,12 +20,14 @@ export const day = z
 
 export const COMPLETENESS = ['complete', 'empty', 'partial', 'unsupported', 'stale', 'unavailable', 'invalid_input'];
 const RESULT = Symbol('result');
-const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+const isDay = (k) => /^\d{4}-\d{2}-\d{2}$/.test(k) && !Number.isNaN(Date.parse(`${k}T12:00:00Z`)) && shiftDate(k, 0) === k;
+const MAX_MESSAGE = 2_000;
+const TOO_LARGE = 'This answer is too large to send, even in part. Ask for a shorter period or fewer items.';
+const UNEXPECTED = 'Unexpected error while reading the data. Try again, or ask for less data at a time.';
 
 // A tool body's answer with metadata (see docs/dev-results.md). `paging.next(n)` returns the input
 // fields that fetch what follows the first n whole records; `paging.list` pages data[list] instead of data.
 export function result(data, meta = {}, paging = {}) {
-  if (meta.completeness !== undefined && !COMPLETENESS.includes(meta.completeness)) throw new TypeError('bad completeness');
   return { [RESULT]: true, data, meta, paging };
 }
 
@@ -35,35 +37,41 @@ export async function run(fn, defaults = {}) {
   try {
     const out = await fn();
     const r = out?.[RESULT] ? out : { data: out, meta: {}, paging: {} };
-    const text = fit(compact(r.data) ?? null, { ...defaults, ...r.meta }, r.paging);
-    if (text) return { content: [{ type: 'text', text }] };
-    throw new Error('metadata alone exceeds the size limit');
+    const meta = { ...defaults, ...r.meta };
+    if (meta.completeness !== undefined && !COMPLETENESS.includes(meta.completeness)) throw new TypeError('bad completeness');
+    if (meta.warnings !== undefined && !(Array.isArray(meta.warnings) && meta.warnings.every((w) => typeof w === 'string'))) throw new TypeError('bad warnings');
+    const text = fit(compact(r.data) ?? null, meta, r.paging);
+    return text ? { content: [{ type: 'text', text }] } : failure(TOO_LARGE);
   } catch (err) {
-    if (err instanceof UserError) return { content: [{ type: 'text', text: err.message }], isError: true };
-    // Exception messages can carry upstream bodies, paths or personal data: log and show neither.
-    console.error(`Unexpected error in tool: ${err?.name ?? typeof err}${/^[A-Z0-9_]+$/.test(err?.code) ? ` (${err.code})` : ''}`);
-    return { content: [{ type: 'text', text: 'Unexpected error while reading the data. Try again, or ask for less data at a time.' }], isError: true };
+    if (err instanceof UserError) return failure(err.message.length <= MAX_MESSAGE ? err.message : UNEXPECTED);
+    // Names, codes and messages can carry upstream bodies, paths or personal data: log and show none of them.
+    console.error('Unexpected error in a tool (details withheld).');
+    return failure(UNEXPECTED);
   }
 }
 
+const failure = (text) => ({ content: [{ type: 'text', text }], isError: true });
 const envelope = (data, meta) => JSON.stringify({ today: localDate(new Date()), data, ...(Object.keys(meta).length && { meta }) });
 const size = (v) => JSON.stringify(v)?.length ?? 0;
 // Stands in for one record or day too big to send even alone, so paging always moves forward.
 const tooLarge = (v) => ({ _omitted: 'too_large', chars: size(v), ...(Array.isArray(v) ? { length: v.length } : v && typeof v === 'object' ? { keys: Object.keys(v).slice(0, 50) } : {}) });
 
 // Serializes within MAX_CHARS without cutting JSON: drops trailing whole records (arrays) or whole
-// days (objects keyed by YYYY-MM-DD) and says how to continue. Returns undefined if nothing fits.
+// days (objects keyed by real YYYY-MM-DD dates) and says how to continue. Returns undefined if nothing fits.
 function fit(data, meta, { next, list } = {}) {
   const full = envelope(data, meta);
   if (full.length <= MAX_CHARS) return full;
-  const holder = list !== undefined && data && typeof data === 'object' ? data : null;
+  // Last resort: a size outline of the whole answer, caller metadata kept, no stale continuation.
+  const outline = () => {
+    const { continuation, ...m } = meta;
+    const t = envelope(tooLarge(data), { ...m, ...partial(meta, 'Result too large to send whole. Ask for a narrower range, fewer fields or one item.') });
+    return t.length <= MAX_CHARS ? t : undefined;
+  };
+  const holder = list !== undefined && data && typeof data === 'object' && !Array.isArray(data) ? data : null;
   const target = holder ? holder[list] : data;
-  const days = !Array.isArray(target) && target && typeof target === 'object' && Object.keys(target).length && Object.keys(target).every((k) => ISO_DAY.test(k));
-  if (!Array.isArray(target) && !days) {
-    const m = partial(meta, 'Result too large to send whole. Ask for a narrower range, fewer fields or one item.');
-    return fitText(tooLarge(data), m);
-  }
-  const keys = days ? Object.keys(target).sort() : null;
+  const keys = target && typeof target === 'object' && !Array.isArray(target) ? Object.keys(target).sort() : null;
+  const days = keys?.length > 0 && keys.every(isDay);
+  if (!Array.isArray(target) && !days) return outline();
   const units = (days ? keys.map((k) => target[k]) : target).map((u) => (size(u) > MAX_CHARS ? tooLarge(u) : u));
   const build = (n) => {
     const part = days ? Object.fromEntries(keys.slice(0, n).map((k, i) => [k, units[i]])) : units.slice(0, n);
@@ -73,21 +81,30 @@ function fit(data, meta, { next, list } = {}) {
     if (n < units.length) {
       m.returned = { count: n, total: units.length };
       const last = days && n ? keys[n - 1] : undefined;
-      const cont = next ? next(n) : days && last ? { start_date: shiftDate(last, 1), end_date: meta.requested?.end ?? keys.at(-1) } : undefined;
+      let cont = next ? next(n) : undefined;
+      if (!next && last) {
+        const end = meta.requested?.end ?? keys.at(-1);
+        if (shiftDate(last, 1) <= end) cont = { start_date: shiftDate(last, 1), end_date: end };
+      }
       if (cont) m.continuation = cont;
       else delete m.continuation;
       m.warnings = [...m.warnings, cont ? 'Call again with meta.continuation for the rest.' : 'Ask for a narrower range or fewer items for the rest.'];
       if (last) {
-        if (m.observed?.end > last) m.observed = { ...m.observed, end: last };
-        for (const f of ['missing_dates']) if (Array.isArray(m[f])) m[f] = m[f].filter((d) => d <= last);
+        if (m.observed) {
+          const end = m.observed.end > last ? last : m.observed.end;
+          if (m.observed.start > end) delete m.observed; // no observed day was sent
+          else m.observed = { ...m.observed, end };
+        }
+        if (Array.isArray(m.missing_dates)) m.missing_dates = m.missing_dates.filter((d) => d <= last);
         if (Array.isArray(m.missing_windows)) m.missing_windows = m.missing_windows.filter((w) => w.start <= last).map((w) => (w.end > last ? { ...w, end: last } : w));
       }
     }
     return envelope(holder ? { ...holder, [list]: part } : part, m);
   };
-  // Binary search for the most whole units that fit; length grows with n.
+  // All units with size notes carry no paging overhead, so try them before searching shorter pages.
   const most = () => {
-    let lo = 0, hi = units.length;
+    if (build(units.length).length <= MAX_CHARS) return units.length;
+    let lo = 0, hi = units.length - 1;
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
       if (build(mid).length <= MAX_CHARS) lo = mid;
@@ -100,18 +117,13 @@ function fit(data, meta, { next, list } = {}) {
     units[0] = tooLarge(units[0]); // fits alone but not beside the metadata
     n = most();
   }
-  return n ? build(n) : undefined; // undefined: not even a size note fits beside the metadata
+  return n ? build(n) : outline();
 }
 
 function partial(meta, warning) {
   const keep = meta.completeness && !['complete', 'empty'].includes(meta.completeness);
   return { completeness: keep ? meta.completeness : 'partial', warnings: [...(meta.warnings ?? []), warning] };
 }
-
-const fitText = (data, meta) => {
-  const t = envelope(data, meta);
-  return t.length <= MAX_CHARS ? t : undefined;
-};
 
 // Every day from start to end inclusive, stopping one past `cap` so callers can detect "too long".
 export function daysBetween(start, end, cap) {
@@ -137,7 +149,7 @@ export function compact(v) {
     for (const [k, x] of Object.entries(v)) {
       const c = compact(x);
       if (c !== undefined) o[k] = c;
-      else if (ISO_DAY.test(k)) o[k] = null; // a day without data stays visible as a gap
+      else if (isDay(k)) o[k] = null; // a day without data stays visible as a gap
     }
     return Object.keys(o).length ? o : undefined;
   }
