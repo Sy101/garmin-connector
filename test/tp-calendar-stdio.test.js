@@ -169,3 +169,15 @@ test('a large calendar pages on whole events and the continuation reconstructs i
   assert.deepEqual(keys, [...keys].sort());
   s.stop();
 });
+
+test('(r3-4) the tool description promises only what the reply contains', async () => {
+  serve('/desc', wrap());
+  const s = start('/desc');
+  const { tools } = await s.list();
+  const d = tools.find((t) => t.name === 'tp_planned_workouts').description;
+  assert.doesNotMatch(d, /planned time|distance/i);
+  assert.match(d, /title/i);
+  assert.match(d, /description/i);
+  assert.match(d, /duration/i);
+  s.stop();
+});

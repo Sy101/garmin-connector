@@ -453,3 +453,119 @@ test('(7) refused responses release their connection', async () => {
     srv.close();
   }
 });
+
+// --- fix round 3 ---
+
+// D1: an unknown-zone timed event's real local date may be a day either side of its written date.
+const ET = 'DTSTART;TZID="(UTC-05:00) Eastern Time":';
+const zurich = (...events) => parseIcs(cal(...events.flat()), { zone: 'Europe/Zurich' });
+
+test('D1 repro: an unknown-zone event written the evening before the range makes it partial, not empty', () => {
+  const r = selectPlanned(zurich(ev('u', `${ET}20261214T233000`, 'SUMMARY:Late')), { start: '2026-12-15', end: '2026-12-15', today: TODAY });
+  assert.deepEqual(r.list, []);
+  assert.equal(r.meta.completeness, 'partial');
+  assert.equal(r.meta.unknown_zone, 1);
+  assert.match(r.meta.warnings.join(' '), /time zone/i);
+});
+
+test('D1 edges: written one day around either edge flags the range; two days away does not', () => {
+  const range = { start: '2026-12-15', end: '2026-12-17', today: TODAY };
+  for (const day of ['20261214', '20261215', '20261217', '20261218']) {
+    const r = selectPlanned(zurich(ev('u', `${ET}${day}T120000`)), range);
+    assert.equal(r.meta.completeness, 'partial', day);
+    assert.equal(r.meta.unknown_zone, 1, day);
+  }
+  for (const day of ['20261213', '20261219']) {
+    const r = selectPlanned(zurich(ev('u', `${ET}${day}T120000`)), range);
+    assert.equal(r.meta.completeness, 'empty', day);
+    assert.equal(r.meta.unknown_zone, undefined, day);
+    assert.equal(r.meta.warnings, undefined, day);
+  }
+});
+
+test('D1 controls: all-day and floating events next to the range are certain', () => {
+  for (const e of [ev('a', 'DTSTART;VALUE=DATE:20261214'), ev('f', 'DTSTART:20261214T233000')]) {
+    const r = selectPlanned(zurich(e), { start: '2026-12-15', end: '2026-12-15', today: TODAY });
+    assert.equal(r.meta.completeness, 'empty');
+    assert.equal(r.meta.unknown_zone, undefined);
+  }
+});
+
+test('D1: a range holding only unknown-zone events is partial, and listed events keep their flag', () => {
+  const r = selectPlanned(zurich(ev('u', `${ET}20261215T120000`, 'SUMMARY:U')), { start: '2026-12-15', end: '2026-12-15', today: TODAY });
+  assert.deepEqual(r.list.map((e) => [e.title, e.timing]), [['U', 'unknown_zone']]);
+  assert.equal(r.meta.completeness, 'partial');
+  assert.equal(r.meta.unknown_zone, 1);
+});
+
+// 1: RFC 5545 folds octets, so a fold may split a UTF-8 character.
+test('(r3-1) a fold inside a multi-byte character keeps the character (2, 3 and 4 bytes, every split, CRLF and LF)', async () => {
+  const parts = [Buffer.from('BEGIN:VCALENDAR\r\n')];
+  const want = [];
+  for (const ch of ['é', '€', '😀']) {
+    const b = Buffer.from(ch);
+    for (let k = 1; k < b.length; k++) {
+      for (const fold of ['\r\n ', '\n\t']) {
+        const i = want.length;
+        want.push(`x${i}${ch}y`);
+        parts.push(Buffer.from(`BEGIN:VEVENT\r\nUID:${i}\r\nDTSTART:2026121${i % 10}\r\nSUMMARY:x${i}`), b.subarray(0, k), Buffer.from(fold), b.subarray(k), Buffer.from('y\r\nEND:VEVENT\r\n'));
+      }
+    }
+  }
+  parts.push(Buffer.from('END:VCALENDAR\r\n'));
+  const srv = createServer((_, res) => res.end(Buffer.concat(parts))).listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  try {
+    const text = await fetchCalendarText(`http://127.0.0.1:${srv.address().port}/`, { allowLoopback: true });
+    assert.deepEqual(parseIcs(text, { zone: 'UTC' }).events.map((e) => e.title).sort(), want.sort());
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+  }
+});
+
+// 2 and 3: redirect limit and private addresses on every hop.
+test('(r3-2, r3-3) redirects: exactly the limit passes, one more and loops are refused; private targets are refused', async () => {
+  const srv = createServer((req, res) => {
+    const m = /^\/r\/(\d+)$/.exec(req.url);
+    if (m && +m[1] > 0) return res.writeHead(302, { location: `/r/${+m[1] - 1}` }).end();
+    if (m) return res.end(cal(...ev('a', 'DTSTART:20261215', 'SUMMARY:end')));
+    if (req.url === '/loop') return res.writeHead(302, { location: '/loop' }).end();
+    if (req.url.startsWith('/to/')) return res.writeHead(302, { location: decodeURIComponent(req.url.slice(4)) }).end();
+    res.writeHead(404).end();
+  }).listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const get = (p) => fetchCalendarText(base + p, { allowLoopback: true });
+  try {
+    assert.match(await get('/r/3'), /SUMMARY:end/);
+    await assert.rejects(get('/r/4'), (e) => e.reason === 'redirected');
+    await assert.rejects(get('/loop'), (e) => e.reason === 'redirected');
+    for (const target of ['https://10.0.0.1/a.ics', 'https://172.16.5.4/a.ics', 'https://192.168.1.1/a.ics', 'https://169.254.169.254/a.ics', 'https://100.64.0.1/a.ics',
+      'https://[fc00::1]/a.ics', 'https://[fd12::1]/a.ics', 'https://[fe80::1]/a.ics', 'https://0.0.0.1/a.ics', 'https://[::ffff:10.0.0.1]/a.ics']) {
+      await assert.rejects(get('/to/' + encodeURIComponent(target)), (e) => e.reason === 'redirected', target);
+    }
+  } finally {
+    srv.closeAllConnections();
+    srv.close();
+  }
+});
+
+test('(r3-3) the typed link: private literals are refused, IPv4-compatible loopback is loopback, public addresses pass', () => {
+  for (const h of ['10.0.0.1', '172.31.255.255', '192.168.0.10', '169.254.169.254', '100.127.0.1', '0.0.0.1', '0.0.0.0', '[fc00::1]', '[fe80::1]', '[febf::1]', '[::ffff:192.168.0.1]']) {
+    assert.equal(validateCalendarLink(`https://${h}/${SECRET}.ics`).problem, 'private', h);
+  }
+  assert.equal(validateCalendarLink(`https://[::7f00:1]/${SECRET}.ics`).problem, 'loopback');
+  assert.equal(validateCalendarLink(`https://[::127.0.0.1]/${SECRET}.ics`).problem, 'loopback');
+  for (const h of ['8.8.8.8', '172.32.0.1', '100.128.0.1', '192.169.0.1', '[2001:db8::1]']) assert.equal(validateCalendarLink(`https://${h}/a.ics`).ok, true, h);
+  assert.ok(!validateCalendarLink(`https://10.0.0.1/${SECRET}.ics`).message.includes(SECRET));
+});
+
+// 5: timed events with a reliable end overlap the range like multi-day all-day events.
+test('(r3-5) a timed event from the evening before into the range is listed; one ending at midnight is not', () => {
+  const p = parsed(ev('n', 'DTSTART:20261214T220000Z', 'DTEND:20261215T020000Z', 'SUMMARY:night'), ev('d', 'DTSTART:20261214T230000Z', 'DURATION:PT2H', 'SUMMARY:dur'),
+    ev('m', 'DTSTART:20261214T220000Z', 'DTEND:20261215T000000Z', 'SUMMARY:midnight'), ev('o', 'DTSTART:20261214T220000Z', 'SUMMARY:open'));
+  const r = selectPlanned(p, { start: '2026-12-15', end: '2026-12-15', today: TODAY });
+  assert.deepEqual(r.list.map((e) => [e.title, e.date, e.end_date]), [['night', '2026-12-14', '2026-12-15'], ['dur', '2026-12-14', '2026-12-15']]);
+  assert.equal(p.events.find((e) => e.title === 'midnight').end_date, undefined);
+});

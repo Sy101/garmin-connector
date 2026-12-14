@@ -23,6 +23,7 @@ const LINK_PROBLEMS = {
   credentials: `The calendar link contains a user name or password, which a TrainingPeaks calendar link never does. ${HOW_TO_LINK}`,
   too_long: `The calendar link is too long to be a TrainingPeaks calendar link. ${HOW_TO_LINK}`,
   loopback: `The calendar link points at this computer, not at TrainingPeaks. ${HOW_TO_LINK}`,
+  private: `The calendar link points at a private network address, not at TrainingPeaks. ${HOW_TO_LINK}`,
 };
 const FETCH_PROBLEMS = {
   // TrainingPeaks answers a reset or unknown link with HTTP 400 "Invalid key".
@@ -37,8 +38,23 @@ const FETCH_PROBLEMS = {
 };
 const fail = (reason) => Object.assign(new UserError(FETCH_PROBLEMS[reason]), { reason });
 
-// WHATWG URL already turns 0x7f.1, 2130706433 etc. into 127.x; IPv4-mapped IPv6 arrives as [::ffff:7f00:1].
-const LOOPBACK = /^(([a-z0-9-]+\.)*localhost\.?|127(\.\d{1,3}){3}|0\.0\.0\.0|\[::1?\]|\[::ffff:(7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\])$/i;
+// Rule, for the typed link and every redirect hop alike: loopback is refused unless the synthetic-test opt-in is set, and
+// private, link-local, shared (CGNAT) and 0.x literal addresses are always refused. Only literal addresses are checked:
+// a name that resolves to a private address is out of scope (no DNS lookup here). WHATWG URL already turns 0x7f.1,
+// 2130706433 and [::ffff:127.0.0.1] into canonical forms.
+function addressKind(host) {
+  if (/^(([a-z0-9-]+\.)*localhost\.?|\[::1?\])$/i.test(host)) return 'loopback';
+  const m = /^\[::(ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/i.exec(host); // IPv4-mapped or IPv4-compatible IPv6
+  const v4 = m ? [parseInt(m[2], 16) >> 8, parseInt(m[2], 16) & 255, parseInt(m[3], 16) >> 8] : /^\d+\.\d+\.\d+\.\d+$/.test(host) ? host.split('.').map(Number) : null;
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 127) return 'loopback';
+    if (a === 0 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)) return 'private';
+    return undefined;
+  }
+  if (/^\[(f[cd]|fe[89ab])[0-9a-f]*:/i.test(host)) return 'private'; // fc00::/7 unique local, fe80::/10 link-local
+  return undefined;
+}
 
 // The documented form is a webcal:// link from Settings > Account > Calendar; webcal(s) becomes https. The host is not
 // restricted because TrainingPeaks does not document it. Plain HTTP is allowed only for loopback with the test opt-in.
@@ -55,7 +71,8 @@ export function validateCalendarLink(raw, { allowLoopback = false } = {}) {
     return no('not_a_link');
   }
   if (u.username || u.password) return no('credentials');
-  const loop = LOOPBACK.test(u.hostname);
+  const kind = addressKind(u.hostname), loop = kind === 'loopback';
+  if (kind === 'private') return no('private');
   if (loop && !allowLoopback) return no('loopback');
   if (u.protocol !== 'https:' && !(loop && u.protocol === 'http:')) return no('scheme');
   u.hash = '';
@@ -108,7 +125,8 @@ export async function fetchCalendarText(url, { allowLoopback = false, timeoutMs 
         if ((n += c.length) > maxBytes) throw fail('too_large'); // leaving the loop cancels the stream
         chunks.push(c);
       }
-      const text = new TextDecoder().decode(Buffer.concat(chunks));
+      // RFC 5545 folds octets, so a fold can split a UTF-8 character: unfold the bytes before decoding (latin1 maps bytes 1:1).
+      const text = new TextDecoder().decode(Buffer.from(Buffer.concat(chunks).toString('latin1').replace(/(?:\r\n?|\n)[ \t]/g, ''), 'latin1'));
       if (!/BEGIN:VCALENDAR/i.test(text)) throw fail('not_calendar');
       return text;
     }
@@ -146,6 +164,7 @@ function icsTime(p) {
 const formats = new Map();
 // The wall clock in `zone` at instant ms, read as if it were UTC.
 function wallIn(ms, zone) {
+  if (formats.size > 500) formats.clear(); // bounded: zone names come from feeds
   if (!formats.has(zone)) formats.set(zone, new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }));
   const o = Object.fromEntries(formats.get(zone).formatToParts(ms).map((x) => [x.type, x.value]));
   return Date.UTC(+o.year, o.month - 1, +o.day, +o.hour, +o.minute, +o.second);
@@ -164,6 +183,7 @@ function ianaZone(tzid) {
       new Intl.DateTimeFormat('en-US', { timeZone: name });
       found = name;
     } catch {}
+    if (ianaCache.size > 500) ianaCache.clear(); // bounded: TZIDs come from feeds
     ianaCache.set(tzid, found);
   }
   return ianaCache.get(tzid);
@@ -215,7 +235,11 @@ function addEnd(out, ev, start, zone, fixedZones) {
     if (start.ms !== undefined && e.ms !== undefined) diff = e.ms - start.ms;
     else if (start.wall !== undefined && e.wall !== undefined && start.tzid === e.tzid) diff = e.wall - start.wall;
   }
-  if (diff > 0) out.duration_minutes = Math.round(diff / 60_000);
+  if (!(diff > 0)) return;
+  out.duration_minutes = Math.round(diff / 60_000);
+  // The local day of the last moment (an end at midnight does not reach the next day), so ranges overlap like all-day spans.
+  const last = show(start.ms !== undefined ? wallIn(start.ms + diff - 1, zone) : start.wall + diff - 1).date;
+  if (last > out.date) out.end_date = last;
 }
 
 // Parses a feed into workouts in the local zone. Never throws on bad input: unreadable entries are counted and left out.
@@ -304,16 +328,15 @@ export function parseIcs(text, { zone = localZone() } = {}) {
   events.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); // stable for paging by offset
   const complete = ended && !truncated;
   const parsed = { events: events.map(([, o]) => o), cancelledDates, series, stats, complete, zone };
-  parsed.warnings = warnings(parsed, parsed.events, series.length);
+  parsed.warnings = warnings(parsed, parsed.events.filter((e) => e.timing === 'unknown_zone').length, series.length);
   return parsed;
 }
 
-function warnings({ stats, complete }, events, repeating) {
-  const unknown = events.filter((e) => e.timing === 'unknown_zone').length;
+function warnings({ stats, complete }, unknown, repeating) {
   return [
     !complete && 'The calendar feed looked incomplete (cut off), so some entries may be missing. Try again later.',
     stats.skipped && `${stats.skipped} calendar entries could not be read and were left out.`,
-    unknown && `${unknown} entries use a time zone this extension cannot read; their times are shown as written in the feed.`,
+    unknown && `${unknown} entries use a time zone this extension cannot read; their times are shown as written in the feed and may really fall a day earlier or later.`,
     repeating && `${repeating} repeating entries are not expanded: only first dates and moved dates are listed, so other repeats may be missing (a series that has already ended still counts here).`,
   ].filter(Boolean);
 }
@@ -331,9 +354,11 @@ export function selectPlanned(parsed, { start, end, today, offset = 0, retrieved
   // Repeats are never expanded (rule): any live series starting by `end` might repeat in range, even after UNTIL or COUNT
   // ends it (not evaluated), so such a reply is never 'empty' or 'complete'.
   const repeating = parsed.series.filter((d) => d <= end).length;
-  const unknown = inRange.filter((e) => e.timing === 'unknown_zone').length;
+  // Rule: a timed entry in an unreadable zone may really fall a day either side of its written dates, so any such entry
+  // written within one day of the range is counted and makes the reply 'partial', whether or not it is listed.
+  const unknown = parsed.events.filter((e) => e.timing === 'unknown_zone' && e.date <= shiftDate(end, 1) && (e.end_date ?? e.date) >= shiftDate(start, -1)).length;
   const warn = [
-    ...warnings(parsed, inRange, repeating),
+    ...warnings(parsed, unknown, repeating),
     missing.length && `The TrainingPeaks calendar only covers about ${FEED_WINDOW.days_back} days back and ${FEED_WINDOW.days_ahead} days ahead (${win.start} to ${win.end}), so other dates are unknown, not free. For past workouts use tp_workouts.`,
   ].filter(Boolean);
   const meta = {
@@ -344,7 +369,7 @@ export function selectPlanned(parsed, { start, end, today, offset = 0, retrieved
     retrieved_at: retrievedAt,
     feed_delay: FEED_DELAY,
     local_time_zone: parsed.zone,
-    completeness: !covered && !inRange.length ? 'unavailable' : missing.length || !parsed.complete || repeating || parsed.stats.skipped ? 'partial' : inRange.length ? 'complete' : 'empty',
+    completeness: !covered && !inRange.length ? 'unavailable' : missing.length || !parsed.complete || repeating || unknown || parsed.stats.skipped ? 'partial' : inRange.length ? 'complete' : 'empty',
     ...(missing.length && { missing_windows: missing }),
     ...(cancelled && { cancelled }),
     ...(repeating && { recurrence_not_expanded: repeating }),

@@ -60,8 +60,9 @@ server.registerTool(
   {
     title: 'TrainingPeaks planned workouts',
     description:
-      "Planned workouts from the user's TrainingPeaks calendar (about 5 days back to 14 days ahead), with the coach's description and planned time/distance. " +
-      'Local dates and times; timing says whether a time is all-day, UTC, zoned, floating or in an unreadable zone. meta gives the feed window and retrieval time.',
+      "Planned workouts from the user's TrainingPeaks calendar (about 5 days back to 14 days ahead): title, the coach's description text, local date and time, " +
+      'end date and duration in minutes when the feed gives them, and status or repeat notes. timing says whether a time is all-day, UTC, zoned, floating or in an unreadable zone. ' +
+      'meta gives the feed window and retrieval time.',
     inputSchema: z.object({
       ...range('Default: today; end defaults to 14 days after start_date.'),
       offset: z.number().int().min(0).default(0).describe('Skip this many workouts. Use meta.continuation when a result was too large.'),
