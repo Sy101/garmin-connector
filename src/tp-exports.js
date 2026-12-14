@@ -14,6 +14,21 @@
 //   an old export is not proof that later sessions never happened.
 // - The athlete may confirm the window of a single Workout Summary (the only snapshot present); that window,
 //   never past today, is the only "reliable" coverage.
+// - Resources: every input inside EXPORT_LIMITS stays bounded. Parsing keeps only schema columns and non-empty
+//   values (maxCells), at most maxRows rows and maxSnapshots distinct tables per read; anything past a limit is
+//   skipped with a named reason and listed in limits_hit. Measured under a 256 MiB heap cap: see
+//   test/tp-exports-memory.test.js.
+//
+// Notes for callers (workout, metrics and load tools):
+// - status 'partial' or any warning (invalid_rows, invalid_values) means rows were rejected; a rejected row has
+//   no known day, so never bridge inferred gaps as rest when either is present.
+// - coverage.gaps lists only the space between known intervals; days before the first and after the last are
+//   unknown too. coverage.invalid_days are never rest.
+// - Use dispute.dates (every date a disputed workout carries), not dispute.date (the first of them).
+// - coverage.disputed_days leaves out disputes among planned-only workouts (affects_completed: false).
+// - A vanished or empty folder refuses every confirmation with unknown_snapshot.
+// - sources and versions[].snapshots list at most 8 ids; source_count and snapshot_count give the totals.
+// - skipped.snapshot_limit counts tables left out plus files not read once the cap was reached.
 import { readdir, lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -30,7 +45,9 @@ export const EXPORT_LIMITS = Object.freeze({
   maxEntryBytes: 32 * MiB, // one CSV, expanded
   maxArchiveBytes: 64 * MiB, // all CSVs of one archive, expanded
   maxRows: 250_000, // parsed rows kept per read
-  maxCacheBytes: 128 * MiB, // parsed-file cache (estimated)
+  maxCells: 2_000_000, // non-empty normalized values kept per read (a full 12-month summary is ~50k)
+  maxSnapshots: 32, // distinct tables per read: TrainingPeaks writes one CSV per export; 32 covers weekly exports for 8 months
+  maxCacheBytes: 128 * MiB, // parsed files (estimated from text size) plus retained views (measured)
 });
 
 const PREFIX = /^(workout|metrics)export[-_ ]/i; // not WorkoutFileExport (raw FIT files)
@@ -43,12 +60,14 @@ const NUM = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 // RFC 4180 CSV. Rows whose field count differs from the header are rejected (counted), never shifted.
 // An unterminated quote means a partially written file: the whole table is refused.
-// Memory is bounded for any input: blank and separator-only lines are skipped without being stored, invalid
-// rows are only counted, a field longer than MAX_FIELD or a line wider than MAX_COLS makes that row invalid
-// without keeping its text, and non-blank lines past maxRows (+ header) stop the parse. Work is one pass.
+// One pass over the text. Blank, whitespace-only and separator-only lines are skipped and never stored;
+// invalid rows are only counted; a field longer than MAX_FIELD or a line wider than MAX_COLS makes that row
+// invalid without keeping its text; non-blank lines past maxRows (+ header) stop the parse. Only the line
+// being read is held in full: with onRow, valid rows go to the caller and are not stored here either.
+// onHeader(headers) and onRow(fields) may return an error code to stop the parse with that error.
 const MAX_FIELD = 2 ** 20; // characters; a long coach comment is a few KB
 const MAX_COLS = 512;
-export function parseCsvStrict(text, { maxRows = Infinity } = {}) {
+export function parseCsvStrict(text, { maxRows = Infinity, onHeader, onRow } = {}) {
   const fail = (error) => ({ headers: [], rows: [], invalidRows: 0, error });
   const n = text.length, rows = [];
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0, headers = null, invalidRows = 0, kept = 0;
@@ -82,7 +101,7 @@ export function parseCsvStrict(text, { maxRows = Infinity } = {}) {
         else field = text.slice(i, e);
         i = e;
       }
-      if (field !== '') blank = false;
+      if (blank && field !== '' && field.trim() !== '') blank = false;
       if (++width <= MAX_COLS) row.push(field);
       if (i >= n) break;
       const c = text.charCodeAt(i);
@@ -95,8 +114,14 @@ export function parseCsvStrict(text, { maxRows = Infinity } = {}) {
     if (!headers) {
       if (bad || row.length < 2) return fail('no_header');
       headers = row.map((h) => h.trim());
+      const stop = onHeader?.(headers);
+      if (stop) return fail(stop);
     } else if (bad || row.length !== headers.length) invalidRows++;
-    else rows.push(row);
+    else if (!onRow) rows.push(row);
+    else {
+      const stop = onRow(row);
+      if (stop) return fail(stop);
+    }
   }
   return headers ? { headers, rows, invalidRows } : fail('no_header');
 }
@@ -150,24 +175,19 @@ const ACTUAL = ['hours', 'distance_m', 'hr_avg', 'power_avg', 'energy'];
 const PLANNED = ['planned_hours', 'planned_distance_m', 'description'];
 
 // Recognises and normalises one CSV table. kind is null (with reason) when it is not a TrainingPeaks export.
-export function parseExportTable(text, { today, maxRows = Infinity }) {
-  const t = parseCsvStrict(text, { maxRows });
-  if (t.error) return { kind: null, reason: t.error === 'too_many_rows' ? t.error : 'malformed', rows: [] };
-  const cols = t.headers.map(norm);
-  if (new Set(cols).size !== cols.length) return { kind: null, reason: 'malformed', rows: [] };
-  const has = (c) => cols.includes(c);
-  const kind =
-    has('workoutday') && has('workouttype') && has('title') && (has('tss') || has('timetotalinhours') || has('plannedduration')) ? 'workouts'
-      : has('timestamp') && has('type') && has('value') ? 'metrics' : null;
-  if (!kind) return { kind: null, reason: 'unrecognized', rows: [] };
-  const issues = { invalid_rows: t.invalidRows, invalid_values: 0, ignored_columns: 0 };
+// Rows are normalised as they are parsed; only schema columns are kept, and only non-empty values.
+// `cells` counts the kept values (zone minutes included); past maxCells the table is refused ('too_many_cells').
+// Invalid values in fields that are not completion evidence (HeartRateMax, PowerMax, cadence, IF, RPE,
+// feeling, zones, planned fields) make the table incomplete but do not set invalid_evidence.
+export function parseExportTable(text, { today, maxRows = Infinity, maxCells = Infinity }) {
+  let kind = null, cols, at, map;
+  const issues = { invalid_rows: 0, invalid_values: 0, ignored_columns: 0 };
   const athletes = {}; // column -> { values: Set of hashes, blanks } ; values are never returned
   const noteAthlete = (c, v) => {
     const a = (athletes[c] ??= { values: new Set(), blanks: 0 });
     v = v.trim();
     v ? a.values.add(hash(v.toLowerCase())) : a.blanks++;
   };
-  const at = (c) => cols.indexOf(c);
   const num = (s) => {
     s = s.trim();
     if (s === '') return null;
@@ -177,57 +197,75 @@ export function parseExportTable(text, { today, maxRows = Infinity }) {
     return undefined; // present but unusable
   };
   const rows = [];
-  if (kind === 'metrics') {
-    const known = new Set(['timestamp', 'type', 'value']);
-    issues.ignored_columns = cols.filter((c) => !known.has(c) && !ATHLETE.has(c)).length;
-    for (const r of t.rows) {
-      const when = parseWhen(r[at('timestamp')]);
-      const type = r[at('type')].trim(), value = r[at('value')].trim();
-      if (!when || !type || !value) { issues.invalid_rows++; continue; }
-      const n = NUM.test(value) ? Number(value) : NaN;
-      rows.push({ date: when.date, time: when.time, type, value, number: Number.isFinite(n) ? n : null });
-      cols.forEach((c, i) => ATHLETE.has(c) && noteAthlete(c, r[i]));
-    }
-  } else {
-    const map = cols.map((c) => (W_FIELDS[c] ? W_FIELDS[c] : ZONE.test(c) ? ['zone'] : c === 'workoutday' || ATHLETE.has(c) ? null : (issues.ignored_columns++, null)));
-    for (const r of t.rows) {
-      const day = r[at('workoutday')].trim();
-      // WorkoutDay is the calendar day the workout belongs to. A Z or offset makes that day ambiguous
-      // (converting would move workouts by this machine's zone), so such a row is rejected and counted.
-      const when = parseWhen(day);
-      if (!when || when.offset) { issues.invalid_rows++; continue; }
-      const o = { date: day.slice(0, 10), title: '', type: '', status: 'unknown', tss: null }; // a calendar day, taken as written
-      let hr = [], pwr = [];
+  let cells = 0;
+  const onHeader = (headers) => {
+    cols = headers.map(norm);
+    if (new Set(cols).size !== cols.length) return 'malformed';
+    const has = (c) => cols.includes(c);
+    kind =
+      has('workoutday') && has('workouttype') && has('title') && (has('tss') || has('timetotalinhours') || has('plannedduration')) ? 'workouts'
+        : has('timestamp') && has('type') && has('value') ? 'metrics' : null;
+    if (!kind) return 'unrecognized';
+    at = Object.fromEntries(cols.map((c, i) => [c, i]));
+    if (kind === 'metrics') {
+      const known = new Set(['timestamp', 'type', 'value']);
+      issues.ignored_columns = cols.filter((c) => !known.has(c) && !ATHLETE.has(c)).length;
+      map = cols.map((c, i) => (ATHLETE.has(c) ? i : -1)).filter((i) => i >= 0); // athlete columns only
+    } else {
+      map = [];
       cols.forEach((c, i) => {
-        const f = map[i];
-        if (ATHLETE.has(c)) noteAthlete(c, r[i]);
-        if (!f) return;
-        if (f[0] === 'zone') {
-          const z = ZONE.exec(c), v = num(r[i]);
-          if (v != null) (z[1] === 'hr' ? hr : pwr)[z[2] - 1] = v;
-          return;
-        }
-        if (!f[1]) return void (o[f[0]] = r[i].trim());
-        const v = num(r[i]);
-        if (v === undefined && f[0] === 'tss') o.tss_invalid = true; // a score was written but is unusable
-        if (v === undefined && ACTUAL.includes(f[0])) o.invalid_evidence = true; // completion evidence is unusable
-        o[f[0]] = v ?? null;
+        if (W_FIELDS[c] || ZONE.test(c) || ATHLETE.has(c)) map.push(i);
+        else if (c !== 'workoutday') issues.ignored_columns++;
       });
-      if (hr.length) o.hr_zone_minutes = Array.from(hr, (x) => x ?? null);
-      if (pwr.length) o.power_zone_minutes = Array.from(pwr, (x) => x ?? null);
-      const did = ACTUAL.some((k) => o[k] > 0);
-      if (did) o.status = o.date > today ? 'unknown' : 'completed'; // a "completed" future day is not trusted
-      else if (o.tss == null && !o.tss_invalid && !o.invalid_evidence && PLANNED.some((k) => o[k])) o.status = 'planned';
-      for (const k of Object.keys(o)) if (o[k] === '' || (o[k] === null && k !== 'tss')) delete o[k];
-      o.title ??= '', o.type ??= '';
-      rows.push(o);
     }
-  }
+  };
+  const onMetric = (r) => {
+    const when = parseWhen(r[at.timestamp]);
+    const type = r[at.type].trim(), value = r[at.value].trim();
+    if (!when || !type || !value) return void issues.invalid_rows++;
+    const n = NUM.test(value) ? Number(value) : NaN;
+    rows.push({ date: when.date, time: when.time, type, value, number: Number.isFinite(n) ? n : null });
+    for (const i of map) noteAthlete(cols[i], r[i]);
+    if ((cells += 5) > maxCells) return 'too_many_cells';
+  };
+  const onWorkout = (r) => {
+    const day = r[at.workoutday].trim();
+    // WorkoutDay is the calendar day the workout belongs to. A Z or offset makes that day ambiguous
+    // (converting would move workouts by this machine's zone), so such a row is rejected and counted.
+    const when = parseWhen(day);
+    if (!when || when.offset) return void issues.invalid_rows++;
+    const o = { date: day.slice(0, 10), title: '', type: '', status: 'unknown', tss: null }; // a calendar day, taken as written
+    let hr = [], pwr = [];
+    for (const i of map) {
+      const c = cols[i], f = W_FIELDS[c];
+      if (ATHLETE.has(c)) { noteAthlete(c, r[i]); continue; }
+      if (!f) { // a zone column
+        const z = ZONE.exec(c), v = num(r[i]);
+        if (v != null) (z[1] === 'hr' ? hr : pwr)[z[2] - 1] = v;
+        continue;
+      }
+      if (!f[1]) { const v = r[i].trim(); if (v) o[f[0]] = v; continue; }
+      const v = num(r[i]);
+      if (v === undefined && f[0] === 'tss') o.tss_invalid = true; // a score was written but is unusable
+      if (v === undefined && ACTUAL.includes(f[0])) o.invalid_evidence = true; // completion evidence is unusable
+      if (v != null) o[f[0]] = v;
+    }
+    if (hr.length) o.hr_zone_minutes = Array.from(hr, (x) => x ?? null);
+    if (pwr.length) o.power_zone_minutes = Array.from(pwr, (x) => x ?? null);
+    if (ACTUAL.some((k) => o[k] > 0)) o.status = o.date > today ? 'unknown' : 'completed'; // a "completed" future day is not trusted
+    else if (o.tss == null && !o.tss_invalid && !o.invalid_evidence && PLANNED.some((k) => o[k])) o.status = 'planned';
+    rows.push(o);
+    if ((cells += Object.keys(o).length + hr.length + pwr.length) > maxCells) return 'too_many_cells';
+  };
+  const t = parseCsvStrict(text, { maxRows, onHeader, onRow: (r) => (kind === 'metrics' ? onMetric(r) : onWorkout(r)) });
+  if (t.error) return { kind: null, reason: ['too_many_rows', 'too_many_cells', 'unrecognized'].includes(t.error) ? t.error : 'malformed', rows: [] };
+  if (!kind) return { kind: null, reason: 'unrecognized', rows: [] }; // header only
+  issues.invalid_rows += t.invalidRows;
   const ids = rows.map((r) => r.source_id);
   const idReliable = kind === 'workouts' && rows.length > 0 && ids.every(Boolean) && new Set(ids).size === ids.length;
   // Any invalid row or value makes the table incomplete: its read is partial and it cannot be confirmed.
   const complete = issues.invalid_rows === 0 && issues.invalid_values === 0;
-  return { kind, rows, issues, complete, athletes, idReliable };
+  return { kind, rows, issues, complete, athletes, idReliable, cells };
 }
 
 const hash = (s) => createHash('sha256').update(s).digest('hex');
@@ -238,6 +276,18 @@ const keyOf = (kind, r, ids) => (kind === 'metrics' ? `${r.date}|${r.time ?? ''}
 const spanKeyOf = (kind, r) => (kind === 'metrics' ? norm(r.type) : '');
 const isDone = (kind, r) => kind === 'metrics' || r.status === 'completed';
 const fp = (r) => JSON.stringify(r);
+const MAX_IDS = 8; // snapshot ids listed per record or dispute version; the full number is in *_count
+
+// Approximate heap size of a JSON-like value, used to cost a retained view before caching it.
+// shortcut: per-object and per-string overheads are typical V8 figures, not measured per build.
+function approxBytes(v) {
+  if (typeof v === 'string') return 16 + v.length;
+  if (v === null || typeof v !== 'object') return 8;
+  let n = Array.isArray(v) ? 16 + 8 * v.length : 24;
+  if (Array.isArray(v)) for (const x of v) n += approxBytes(x);
+  else for (const k in v) n += 16 + approxBytes(v[k]);
+  return n;
+}
 
 // Merges intervals [{start,end}], joining overlapping and adjacent ones.
 function union(list) {
@@ -354,7 +404,7 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
     }
     const vs = [...versions.values()];
     if (vs.length === 1) {
-      for (const r of vs[0].rows) records.push({ ...r, sources: vs[0].snapshots });
+      for (const r of vs[0].rows) records.push({ ...r, sources: vs[0].snapshots.slice(0, MAX_IDS), source_count: vs[0].snapshots.length });
       if (vs[0].snapshots.length > 1) stats.merged++;
       continue;
     }
@@ -363,7 +413,7 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
       date: dates[0], dates, ...(kind === 'metrics' ? { time: sample.time, type: sample.type } : { type: sample.type, title: sample.title }),
       kind: vs.some((v) => !v.rows.length) ? 'presence' : 'values',
       affects_completed: kind === 'workouts' && anyDone,
-      versions: vs.map((v) => ({ snapshots: v.snapshots, records: v.rows })),
+      versions: vs.map((v) => ({ snapshots: v.snapshots.slice(0, MAX_IDS), snapshot_count: v.snapshots.length, records: v.rows })),
     });
   }
   const order = (a, b) => a.date.localeCompare(b.date) || (a.time ?? '').localeCompare(b.time ?? '') || a.type.localeCompare(b.type) || (a.title ?? '').localeCompare(b.title ?? '') || fp(a).localeCompare(fp(b));
@@ -416,15 +466,15 @@ export function reconcileExports(kind, snapshots, { today, confirmations = [], d
 
 // ---------- folder store ----------
 
-// Reads the listed size plus one byte, never more than max + 1: null if over max, 'changed' if the file grew
-// after it was listed (still being written), so the next call reads it again.
-async function readBounded(path, size, max) {
+// Reads the listed size plus one byte, never more than max + 1: null if over max, 'changed' if the file grew,
+// shrank or was replaced after it was listed (not cached, so the next call reads it again).
+export async function readBounded(path, size, max) {
   const fh = await open(path, 'r');
   try {
     const buf = Buffer.alloc(Math.min(size, max) + 1);
     let n = 0, r;
     while (n < buf.length && (r = await fh.read(buf, n, buf.length - n, n)).bytesRead) n += r.bytesRead;
-    return n > max ? null : n > size ? 'changed' : buf.subarray(0, n);
+    return n > max ? null : n !== size ? 'changed' : buf.subarray(0, n); // grew, shrank or was replaced
   } finally {
     await fh.close();
   }
@@ -512,7 +562,7 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
       }
     }
     for (const text of texts) {
-      const table = parseExportTable(text, { today, maxRows: L.maxRows });
+      const table = parseExportTable(text, { today, maxRows: L.maxRows, maxCells: L.maxCells });
       const cost = text.length * 3 + 256; // shortcut: estimated, not measured heap; measure if limits get tight
       if (!table.kind) entry.skips.push(table.reason);
       else entry.units.push({ id: hash(text).slice(0, 16), table, cost }), (entry.cost += cost);
@@ -537,22 +587,26 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
     let list = found.files;
     if (list.length > L.maxFiles) list.slice(L.maxFiles).forEach(() => bump('file_limit')), (list = list.slice(0, L.maxFiles)), hits.add('files');
     const snaps = new Map(), paths = new Map();
-    let bytes = 0, rows = 0, cost = 0;
+    let bytes = 0, rows = 0, cells = 0;
     for (const f of list) {
       if (f.size > (f.zip ? L.maxFileBytes : Math.min(L.maxFileBytes, L.maxEntryBytes))) { bump('too_large'); continue; } // costs no budget
       if (bytes + f.size > L.maxScanBytes) { bump('scan_limit'), hits.add('bytes'); continue; } // a smaller later file may still fit
+      if (snaps.size >= L.maxSnapshots) { bump('snapshot_limit'), hits.add('snapshots'); continue; } // older files: not read
       bytes += f.size;
       const entry = await load(f, today, kind);
       entry.skips.forEach(bump);
       if (entry.skips.includes('too_many_rows')) hits.add('rows');
+      if (entry.skips.includes('too_many_cells')) hits.add('cells');
       paths.set(f.path, entry.units.map((u) => u.id).join());
       for (const u of entry.units) {
         if (u.table.kind !== kind) { bump('wrong_kind'); continue; }
         if (only && u.id !== only) continue;
         const s = snaps.get(u.id);
         if (s) { s.copies++, (s.mtime = Math.max(s.mtime, f.mtime)); continue; }
+        if (snaps.size >= L.maxSnapshots) { bump('snapshot_limit'), hits.add('snapshots'); continue; }
         if (rows + u.table.rows.length > L.maxRows) { bump('row_limit'), hits.add('rows'); continue; }
-        rows += u.table.rows.length, (cost += u.cost);
+        if (cells + u.table.cells > L.maxCells) { bump('cell_limit'), hits.add('cells'); continue; }
+        rows += u.table.rows.length, (cells += u.table.cells);
         snaps.set(u.id, { id: u.id, table: u.table, copies: 1, mtime: f.mtime });
       }
     }
@@ -582,9 +636,10 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
       coverage_advanced: !!progress && (!state?.progress || progress > state.progress),
     };
     if (state?.view) viewBytes -= state.cost;
-    const keep = cost + 1024 <= L.maxCacheBytes; // the view holds about one copy of its snapshots' rows
-    last[kind] = { paths, progress: progress ?? state?.progress, viewKey, view: keep ? core : null, cost: cost + 1024 };
-    if (keep) (viewBytes += cost + 1024), fit();
+    const cost = state?.view === core ? state.cost : approxBytes(core); // measured once per rebuilt view
+    const keep = cost <= L.maxCacheBytes;
+    last[kind] = { paths, progress: progress ?? state?.progress, viewKey, view: keep ? core : null, cost };
+    if (keep) (viewBytes += cost), fit();
     return { ...core, changes };
   }
 

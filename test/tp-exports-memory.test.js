@@ -54,7 +54,8 @@ for (const name of ['wide64_loose', 'wide512_loose', 'wide64_zip', 'wide512_zip'
   test(`memory: wide rows (${name}) are read without storing unused cells`, () => {
     const out = run(name);
     assert.equal(out.skipped.too_many_rows ?? out.skipped.too_many_cells ?? 0, 0);
-    assert.ok(out.records > 100_000, `${out.records} rows`);
+    assert.ok(out.written > 10_000, `${out.written} rows written`);
+    assert.equal(out.records, out.written, 'every row of the file is read');
   });
 }
 

@@ -46,12 +46,24 @@ export function readZip(buf, { want = () => true, maxEntries = 64, maxEntryBytes
         fail(e.code === 'ERR_BUFFER_TOO_LARGE' ? 'too_large' : 'corrupt');
       }
     } else fail('unsupported');
-    if (data.length !== size || (zlib.crc32 && zlib.crc32(data) >>> 0 !== crc)) fail('corrupt'); // a lying header or damaged data
+    if (data.length !== size || checksum(data) !== crc) fail('corrupt'); // a lying header or damaged data
     total += size;
     out.push({ name, data });
   }
   return out;
 }
+
+// CRC-32 (IEEE). zlib.crc32 exists from Node 20.15 / 22.2; older runtimes use this table version.
+const TABLE = Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n >>> 0;
+});
+export function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = TABLE[(c ^ buf[i]) & 255] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+const checksum = zlib.crc32 ? (b) => zlib.crc32(b) >>> 0 : crc32;
 
 function fail(code) {
   throw new ZipError(code);

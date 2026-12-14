@@ -44,6 +44,8 @@ const yearly = (k) => { let s = ID_HEAD; for (let d = 7 * k + 1; d <= 7 * k + 36
 const growth = (n) => Array.from({ length: n }, (_, k) => [`WorkoutExport-${k}.zip`, zip({ 'workouts.csv': yearly(k) })]);
 
 const one = (file, content) => ({ files: [[file, content]] });
+// The exact number of data rows written: header and final newline excluded.
+const counted = (file, text, pack = (t) => t) => ({ files: [[file, pack(text)]], written: text.split('\n').length - 2 });
 const cases = {
   newlines: () => one('workouts.csv', W_HEAD + W_ROW + '\n'.repeat(8 * MiB)),
   crlf: () => one('workouts.csv', W_HEAD + W_ROW + '\r\n'.repeat(4 * MiB)),
@@ -59,12 +61,12 @@ const cases = {
   metrics_newlines: () => one('metrics.csv', M_HEAD + M_ROW + '\n'.repeat(8 * MiB)),
   metrics_rows_over_limit: () => one('MetricsExport-x.zip', zip({ 'metrics.csv': rows(M_HEAD, EXPORT_LIMITS.maxRows + 1, M_ROW) })),
   // round 4: wide rows (unused cells must not be stored)
-  wide64_loose: () => one('workouts.csv', wide('workouts', 64)),
-  wide512_loose: () => one('workouts.csv', wide('workouts', 512)),
-  wide64_zip: () => one('WorkoutExport-w.zip', zip({ 'workouts.csv': wide('workouts', 64) })),
-  wide512_zip: () => one('WorkoutExport-w.zip', zip({ 'workouts.csv': wide('workouts', 512) })),
-  metrics_wide64: () => one('MetricsExport-w.zip', zip({ 'metrics.csv': wide('metrics', 64) })),
-  metrics_wide512: () => one('metrics.csv', wide('metrics', 512)),
+  wide64_loose: () => counted('workouts.csv', wide('workouts', 64)),
+  wide512_loose: () => counted('workouts.csv', wide('workouts', 512)),
+  wide64_zip: () => counted('WorkoutExport-w.zip', wide('workouts', 64), (t) => zip({ 'workouts.csv': t })),
+  wide512_zip: () => counted('WorkoutExport-w.zip', wide('workouts', 512), (t) => zip({ 'workouts.csv': t })),
+  metrics_wide64: () => counted('MetricsExport-w.zip', wide('metrics', 64), (t) => zip({ 'metrics.csv': t })),
+  metrics_wide512: () => counted('metrics.csv', wide('metrics', 512)),
   full_schema_to_size: () => one('WorkoutExport-f.zip', zip({ 'workouts.csv': fullToSize() })),
   full_cells_at_limit: () => one('workouts.csv', fullRows(Math.floor(EXPORT_LIMITS.maxCells / cellsPerFullRow()))),
   full_cells_over_limit: () => one('workouts.csv', fullRows(Math.floor(EXPORT_LIMITS.maxCells / cellsPerFullRow()) + 1)),
@@ -81,7 +83,7 @@ const cases = {
 const name = process.argv[2];
 const dir = await mkdtemp(join(tmpdir(), 'tp-mem-'));
 try {
-  const { files } = cases[name]();
+  const { files, written } = cases[name]();
   for (const [file, content] of files) {
     await mkdir(dirname(join(dir, file)), { recursive: true });
     await writeFile(join(dir, file), content);
@@ -101,7 +103,7 @@ try {
     limits_hit: v.limits_hit, invalid_rows: v.snapshots[0]?.invalid_rows ?? null, max_ids_per_version: most(v.disputes, (d) => most(d.versions, (x) => x.snapshots.length)),
     max_sources: most(v.records, (r) => r.sources.length), ms: Math.round(ms),
     max_rss_mb: Math.round(process.resourceUsage().maxRSS / 1024), retained_mb: Math.round(retained / MiB),
-    cache_mb: Math.round(store.stats().cacheBytes / MiB), max_rows: EXPORT_LIMITS.maxRows,
+    cache_mb: Math.round(store.stats().cacheBytes / MiB), max_rows: EXPORT_LIMITS.maxRows, written: written ?? null,
   }));
 } finally {
   await rm(dir, { recursive: true, force: true });
