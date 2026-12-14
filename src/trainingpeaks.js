@@ -9,11 +9,15 @@ import { readdir, lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { unzipSync, strFromU8 } from 'fflate';
-import { UserError, READ_ONLY, day, run, shiftDate, localDate } from './shared.js';
+import { UserError, READ_ONLY, day, run, result, shiftDate, localDate } from './shared.js';
+import { plannedWorkouts } from './tp-calendar.js';
 
 // Claude Desktop can pass an unset setting, or a default it did not fill in, as literal "${...}" text.
 const setting = (v) => ((v ?? '').includes('${') ? '' : (v ?? '').trim());
 const CALENDAR_LINK = setting(process.env.TP_CALENDAR_LINK);
+// Synthetic tests only: lets the calendar use a loopback HTTP feed and a short deadline. Never set by the manifest.
+const TEST_LOOPBACK = process.env.TP_TEST_ALLOW_LOOPBACK_HTTP === '1';
+const TEST_TIMEOUT = TEST_LOOPBACK && Number(process.env.TP_TEST_FEED_TIMEOUT_MS) > 0 ? Number(process.env.TP_TEST_FEED_TIMEOUT_MS) : undefined;
 const EXPORT_DIR = setting(process.env.TP_EXPORT_DIR) || join(homedir(), 'Downloads');
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // a 12-month summary export is a few MB
 // Only TrainingPeaks' own export files are opened; everything else in the folder is ignored unread.
@@ -22,9 +26,6 @@ const EXPORT_NAME = /^((workout|metrics)export[-_ ].*\.zip|(workouts?|metrics)[^
 const STALE_DAYS = 7;
 const MAX_LOAD_DAYS = 1500; // ~4 years of fitness history is plenty and bounds the loop
 
-const HOW_TO_LINK =
-  'Tell the user how to fix it: 1) on trainingpeaks.com click your name (top right) > Settings > Account > Calendar and copy the calendar link (it starts with webcal://), ' +
-  '2) in Claude Desktop open Settings > Extensions, click TrainingPeaks, paste it into "Calendar link" and save, 3) switch the extension off and on again.';
 const HOW_TO_EXPORT =
   'Tell the user how to fix it: on trainingpeaks.com click your name (top right) > Settings > Export Data, choose up to the last 12 months, ' +
   `and export "Workout Summary" and "Custom Metrics" (not "Workout Files"). Leave the downloaded files in ${EXPORT_DIR}: this extension finds them by itself.`;
@@ -34,7 +35,8 @@ const server = new McpServer(
   {
     instructions:
       "These tools read the user's own TrainingPeaks data, read-only, from two sources. " +
-      'tp_planned_workouts reads the TrainingPeaks calendar (about 5 days back to 14 days ahead; TrainingPeaks updates it within a day). ' +
+      'tp_planned_workouts reads the TrainingPeaks calendar (about 5 days back to 14 days ahead; TrainingPeaks can take up to 24 hours to show changes). ' +
+      'Its times are in the local time zone; dates outside the feed window are unknown, not free (see meta.missing_windows). ' +
       "tp_workouts, tp_training_load and tp_metrics read the user's TrainingPeaks export files, so they are only as fresh as the newest export; each result says until when. " +
       "Fitness (CTL), fatigue (ATL) and form (TSB) are computed here from TSS with TrainingPeaks' published 42/7-day formulas and can differ slightly from TrainingPeaks' own chart. " +
       'If a tool says something is not set up, pass its fix-it steps to the user in plain, friendly language.',
@@ -57,14 +59,22 @@ server.registerTool(
   'tp_planned_workouts',
   {
     title: 'TrainingPeaks planned workouts',
-    description: "Planned workouts from the user's TrainingPeaks calendar (about 5 days back to 14 days ahead), with the coach's description and planned time/distance.",
-    inputSchema: z.object(range('Default: today; end defaults to 14 days ahead.')),
+    description:
+      "Planned workouts from the user's TrainingPeaks calendar (about 5 days back to 14 days ahead): title, the coach's description text, local date and time, " +
+      'end date and duration in minutes when the feed gives them, and status or repeat notes. timing says whether a time is all-day, UTC, zoned, floating or in an unreadable zone. ' +
+      'meta gives the feed window and retrieval time.',
+    inputSchema: z.object({
+      ...range('Default: today; end defaults to 14 days after start_date.'),
+      offset: z.number().int().min(0).default(0).describe('Skip this many workouts. Use meta.continuation when a result was too large.'),
+    }),
     annotations: READ_ONLY,
   },
-  ({ start_date, end_date }) =>
+  ({ start_date, end_date, offset }) =>
     run(async () => {
-      const [s, e] = pickRange(start_date, end_date, today(), shiftDate(today(), 14));
-      return (await fetchCalendar()).filter((w) => w.date >= s && w.date <= e);
+      const [s, e] = pickRange(start_date, end_date, today(), shiftDate(start_date ?? today(), 14));
+      const { list, meta } = await plannedWorkouts({ link: CALENDAR_LINK, start: s, end: e, today: today(), offset, allowLoopback: TEST_LOOPBACK, timeoutMs: TEST_TIMEOUT });
+      // The feed can change between calls, so continuing by offset may skip or repeat an entry that moved meanwhile.
+      return result(list, meta, { next: (n) => ({ start_date: s, end_date: e, offset: offset + n }) });
     }),
 );
 
@@ -154,63 +164,6 @@ server.registerTool(
       };
     }),
 );
-
-// --- calendar (iCal) ---
-
-async function fetchCalendar() {
-  if (!CALENDAR_LINK) throw new UserError(`No TrainingPeaks calendar link is set up yet. ${HOW_TO_LINK}`);
-  const url = CALENDAR_LINK.replace(/^webcal:\/\//i, 'https://');
-  if (!/^https?:\/\//i.test(url)) throw new UserError(`The calendar link should start with webcal:// or https://. ${HOW_TO_LINK}`);
-  let res;
-  try {
-    res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-  } catch {
-    throw new UserError('Could not reach TrainingPeaks. Check the internet connection and try again.');
-  }
-  // TrainingPeaks answers a reset or unknown link with HTTP 400 "Invalid key".
-  if ([400, 401, 403, 404].includes(res.status)) throw new UserError(`TrainingPeaks did not accept the calendar link (it may have been reset, or Premium has ended). ${HOW_TO_LINK}`);
-  if (!res.ok) throw new UserError(`TrainingPeaks returned HTTP ${res.status}. Try again in a few minutes.`);
-  const text = await res.text();
-  if (!text.includes('BEGIN:VCALENDAR')) throw new UserError(`That link did not return a calendar. ${HOW_TO_LINK}`);
-  return parseIcs(text);
-}
-
-const NOISE = new Set(['UID', 'DTSTAMP', 'SEQUENCE', 'CREATED', 'LAST-MODIFIED', 'DTSTART', 'DTEND', 'SUMMARY', 'DESCRIPTION']);
-
-export function parseIcs(text) {
-  const events = [];
-  let ev = null, nested = 0;
-  for (const line of text.replace(/\r?\n[ \t]/g, '').split(/\r?\n/)) { // unfold wrapped lines first
-    if (line === 'BEGIN:VEVENT') (ev = {}), (nested = 0);
-    else if (line === 'END:VEVENT') ev && events.push(ev), (ev = null);
-    else if (!ev) continue;
-    else if (/^BEGIN:/i.test(line)) nested++; // e.g. a VALARM inside the event: not the workout's own fields
-    else if (/^END:/i.test(line)) nested--;
-    else if (!nested) {
-      const m = /^((?:[^":]|"[^"]*")*):(.*)$/.exec(line); // the first colon outside quoted parameters
-      if (m) ev[m[1].split(';')[0].toUpperCase()] = m[2].replace(/\\([\\;,nN])/g, (_, c) => (c === 'n' || c === 'N' ? '\n' : c));
-    }
-  }
-  return events
-    .map((e) => ({
-      ...icsWhen(e.DTSTART),
-      title: e.SUMMARY,
-      description: e.DESCRIPTION,
-      ...Object.fromEntries(Object.entries(e).filter(([k]) => !NOISE.has(k)).map(([k, v]) => [k.toLowerCase(), v])),
-    }))
-    .filter((e) => e.date)
-    .sort((a, b) => (a.date + (a.time ?? '')).localeCompare(b.date + (b.time ?? '')));
-}
-
-// 20261215 (all day), 20261215T060000 (local or TZID) or 20261215T060000Z (UTC, shown in local time).
-function icsWhen(v) {
-  const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?/.exec(v ?? '');
-  if (!m) return {};
-  if (!m[4]) return { date: `${m[1]}-${m[2]}-${m[3]}` };
-  if (!m[7]) return { date: `${m[1]}-${m[2]}-${m[3]}`, time: `${m[4]}:${m[5]}` };
-  const d = new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
-  return { date: localDate(d), time: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` };
-}
 
 // --- export files ---
 

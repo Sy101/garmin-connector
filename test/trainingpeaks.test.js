@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { mkdtemp, mkdir, writeFile, utimes, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { zipSync, strToU8 } from 'fflate';
 import { startMcp, killAll, data } from './mcp-client.js';
 
@@ -77,19 +78,19 @@ test('lists the four TrainingPeaks tools, all read-only', async () => {
 });
 
 test('planned workouts: unfolded, unescaped, alarms ignored, quoted TZID handled', async () => {
-  const s = start();
+  const s = start({ TP_TEST_ALLOW_LOOPBACK_HTTP: '1', NODE_OPTIONS: `--import=${pathToFileURL(join(process.cwd(), 'test', 'no-network.js')).href}` }); // synthetic loopback feed only; network guard on
   const r = await s.call('tp_planned_workouts');
   assert.ok(!r.isError, r.content[0].text);
   const w = data(r);
   assert.deepEqual(w.map((x) => x.title), ['Bike: Sweet spot 3x15', 'Run: Long run']); // the 30-day-old one is outside the default range
   assert.equal(w[0].description, 'Warm up 15 min, then 3x15 at 90% FTP.\nCool down easy.');
   assert.equal(w[0].action, undefined);
-  assert.deepEqual([w[1].date, w[1].time], [iso(dayOffset(3)), '06:15']);
+  assert.deepEqual([w[1].date, w[1].time, w[1].timing], [iso(dayOffset(3)), '06:15', 'unknown_zone']); // not an IANA zone: kept as written, flagged
   s.stop();
 });
 
 test('a reset calendar link (HTTP 400) gives fix-it steps', async () => {
-  const s = start({ TP_CALENDAR_LINK: link.replace('secret', 'reset') });
+  const s = start({ TP_CALENDAR_LINK: link.replace('secret', 'reset'), TP_TEST_ALLOW_LOOPBACK_HTTP: '1', NODE_OPTIONS: `--import=${pathToFileURL(join(process.cwd(), 'test', 'no-network.js')).href}` });
   const r = await s.call('tp_planned_workouts');
   assert.ok(r.isError);
   assert.match(r.content[0].text, /did not accept the calendar link/);
