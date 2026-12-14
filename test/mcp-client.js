@@ -9,6 +9,7 @@ export function startMcp(entry, env) {
   children.push(child);
   const pending = new Map();
   let buf = '', id = 0;
+  child.stdout.setEncoding('utf8'); // decode as a stream, so a character split across chunks survives
   child.stdout.on('data', (d) => {
     buf += d;
     for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) {
