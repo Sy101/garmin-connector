@@ -29,6 +29,12 @@
 // - A vanished or empty folder refuses every confirmation with unknown_snapshot.
 // - sources and versions[].snapshots list at most 8 ids; source_count and snapshot_count give the totals.
 // - skipped.snapshot_limit counts tables left out plus files not read once the cap was reached.
+// - status is 'partial' (never 'ok' or 'empty') whenever a file was skipped or a limit was hit; 'conflict' stays
+//   'conflict' and still lists skipped and limits_hit.
+// - Files are read newest first by modification time. When a limit leaves files unread, unread_files gives
+//   their number and action is 'remove_older_exports' (unless a conflict already set 'isolate_folder');
+//   changes.unread counts them, and they are never counted in changes.removed.
+// - A file that cannot be read (locked by a sync or antivirus program) is not cached: the next call retries it.
 import { readdir, lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -544,8 +550,8 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
     const max = f.zip ? L.maxFileBytes : Math.min(L.maxFileBytes, L.maxEntryBytes);
     const buf = await readBounded(f.path, f.size, max).catch(() => undefined);
     let texts = [];
-    if (buf === undefined) entry.skips.push('unreadable');
-    else if (buf === 'changed') return { ...entry, key: null, skips: ['changing'] }; // not cached
+    if (buf === undefined) return { ...entry, key: null, skips: ['unreadable'] }; // locked or vanished: not cached, retried next call
+    if (buf === 'changed') return { ...entry, key: null, skips: ['changing'] }; // not cached
     else if (buf === null) entry.skips.push('too_large');
     else if (!f.zip) texts = [buf.toString('utf8')];
     else {
@@ -582,16 +588,16 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
       delete last[kind];
       return { ...base, status: 'unavailable', reason: found.error, confirmations: refuseAll(confirmations) };
     }
-    const skipped = { ...found.skipped }, hits = new Set();
+    const skipped = { ...found.skipped }, hits = new Set(), unread = new Set(); // unread: left out by a limit
     const bump = (r) => (skipped[r] = (skipped[r] ?? 0) + 1);
     let list = found.files;
-    if (list.length > L.maxFiles) list.slice(L.maxFiles).forEach(() => bump('file_limit')), (list = list.slice(0, L.maxFiles)), hits.add('files');
+    if (list.length > L.maxFiles) list.slice(L.maxFiles).forEach((f) => bump('file_limit') + unread.add(f.path)), (list = list.slice(0, L.maxFiles)), hits.add('files');
     const snaps = new Map(), paths = new Map();
     let bytes = 0, rows = 0, cells = 0;
     for (const f of list) {
       if (f.size > (f.zip ? L.maxFileBytes : Math.min(L.maxFileBytes, L.maxEntryBytes))) { bump('too_large'); continue; } // costs no budget
-      if (bytes + f.size > L.maxScanBytes) { bump('scan_limit'), hits.add('bytes'); continue; } // a smaller later file may still fit
-      if (snaps.size >= L.maxSnapshots) { bump('snapshot_limit'), hits.add('snapshots'); continue; } // older files: not read
+      if (bytes + f.size > L.maxScanBytes) { bump('scan_limit'), hits.add('bytes'), unread.add(f.path); continue; } // a smaller later file may still fit
+      if (snaps.size >= L.maxSnapshots) { bump('snapshot_limit'), hits.add('snapshots'), unread.add(f.path); continue; } // older files: not read
       bytes += f.size;
       const entry = await load(f, today, kind);
       entry.skips.forEach(bump);
@@ -613,26 +619,29 @@ export function createExportStore({ dir, limits = {}, dedicatedFolder = false, n
     const present = new Set(found.files.map((f) => f.path));
     for (const [p, e] of files) if (e.kind === kind && !present.has(p)) files.delete(p), (fileBytes -= e.cost); // file gone
     const state = last[kind];
-    const viewKey = JSON.stringify([today, only, [...snaps.values()].map((s) => [s.id, s.copies, s.mtime]).sort(), skipped, [...hits], confirmations, dedicatedFolder]);
+    const viewKey = JSON.stringify([today, only, [...snaps.values()].map((s) => [s.id, s.copies, s.mtime]).sort(), skipped, [...hits], unread.size, confirmations, dedicatedFolder]);
     let core = !only && state?.viewKey === viewKey ? state.view : null;
+    const incomplete = Object.keys(skipped).length > 0 || hits.size > 0;
     if (!core) {
       if (!snaps.size) {
-        core = { ...base, status: Object.keys(skipped).length ? 'partial' : 'none', confirmations: refuseAll(confirmations), ...(only ? { reason: 'snapshot_not_found' } : {}) };
+        core = { ...base, status: incomplete ? 'partial' : 'none', confirmations: refuseAll(confirmations), ...(only ? { reason: 'snapshot_not_found' } : {}) };
       } else {
-        const folderComplete = !Object.keys(skipped).length && !hits.size;
-        const r = reconcileExports(kind, [...snaps.values()], { today, confirmations, dedicatedFolder, folderComplete });
-        const partial = !folderComplete || r.warnings.length; // warnings: invalid_rows, invalid_values
-        core = { ...base, ...r, today, status: r.status === 'ok' && partial ? 'partial' : r.status };
+        const r = reconcileExports(kind, [...snaps.values()], { today, confirmations, dedicatedFolder, folderComplete: !incomplete });
+        const partial = incomplete || r.warnings.length; // warnings: invalid_rows, invalid_values
+        core = { ...base, ...r, today, status: (r.status === 'ok' || r.status === 'empty') && partial ? 'partial' : r.status };
       }
       core.skipped = skipped, (core.limits_hit = [...hits]);
+      if (unread.size) (core.unread_files = unread.size), (core.action ??= 'remove_older_exports');
     }
     if (only) return core; // single-snapshot reads leave change tracking and the retained view alone
     const progress = kind === 'workouts' ? core.coverage?.completed?.last : core.coverage?.observed?.last;
     const prev = state?.paths ?? new Map();
+    for (const p of unread) if (prev.has(p)) paths.set(p, prev.get(p)); // still on disk: not removed, not edited
     const changes = {
       added: [...paths.keys()].filter((p) => !prev.has(p)).length,
       edited: [...paths].filter(([p, ids]) => prev.has(p) && prev.get(p) !== ids).length,
       removed: [...prev.keys()].filter((p) => !paths.has(p)).length,
+      unread: unread.size,
       coverage_advanced: !!progress && (!state?.progress || progress > state.progress),
     };
     if (state?.view) viewBytes -= state.cost;

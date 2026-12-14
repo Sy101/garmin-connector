@@ -527,7 +527,7 @@ test('24 overlapping annual exports: fast first and warm reads, then additions, 
     warm.sort((a, b) => a - b);
     assert.ok(warm[Math.floor(warm.length * 0.95)] < 50, `warm p95 ${warm[28].toFixed(1)} ms`);
     const unchanged = await s.read('workouts');
-    assert.deepEqual(unchanged.changes, { added: 0, edited: 0, removed: 0, coverage_advanced: false });
+    assert.deepEqual(unchanged.changes, { added: 0, edited: 0, removed: 0, unread: 0, coverage_advanced: false });
     const bytes = s.stats().cacheBytes;
     for (let k = 0; k < 100; k++) await s.read('workouts');
     assert.equal(s.stats().cacheBytes, bytes, 'no growth over repeated unchanged reads');
