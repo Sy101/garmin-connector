@@ -148,3 +148,70 @@ test('a future start_date without end_date says what is wrong', async () => {
   await assert.rejects(healthData(async () => [], { metric: 'steps', start_date: '2026-12-05' }, { today }), (e) => /today/.test(e.message) && !/after end_date/.test(e.message));
   await assert.rejects(healthData(async () => [], { metric: 'steps', start_date: '2026-12-05', end_date: '2026-12-04' }, { today }), /start_date is after end_date/);
 });
+
+// Thrown values the real client never produces; the invariants must hold anyway.
+const boom = () => { throw new Error('getter boom SECRET'); };
+const HOSTILE = {
+  'getter on code': () => Object.defineProperty(new Error('x'), 'code', { get: boom }),
+  'getter on status': () => Object.defineProperty(new Error('x'), 'status', { get: boom }),
+  'getter on message': () => Object.defineProperty(new Error('x'), 'message', { get: boom }),
+  'getter on retryAt': () => Object.defineProperty(err('x', 429, { code: 'busy' }), 'retryAt', { get: boom }),
+  'Proxy throwing on every access': () => new Proxy({}, { get: boom, has: boom, getPrototypeOf: boom, ownKeys: boom, getOwnPropertyDescriptor: boom }),
+  'code whose toString throws': () => err('x', 500, { code: { toString: boom, valueOf: boom } }),
+  null: () => null,
+  undefined: () => undefined,
+  string: () => 'SECRET string',
+  number: () => 42,
+  symbol: () => Symbol('SECRET'),
+};
+const W4 = { metric: 'daily_summary', start_date: START, end_date: shift(START, 4 * 28 - 1) };
+
+for (const [name, make] of Object.entries(HOSTILE)) {
+  test(`a thrown ${name} is unavailable: siblings stopped, answered parts kept, caller abort still cancels`, async () => {
+    for (const [where, fail] of [['first', 0], ['middle', 2], ['last', 3]]) {
+      const quick = fail === 0 ? 1 : 0;
+      const get = (p, q, signal) => {
+        const i = Math.round((Date.parse(q.startDate) - Date.parse(START)) / 864e5 / 28);
+        if (i === quick) return Promise.resolve([{ calendarDate: q.startDate }]);
+        if (i === fail) return sleep(10).then(() => { throw make(); });
+        return new Promise((resolve, reject) => {
+          const t = setTimeout(() => resolve([{ calendarDate: q.startDate }]), 300);
+          signal.addEventListener('abort', () => { clearTimeout(t); reject(err('x', undefined, { code: 'cancelled' })); }, { once: true });
+        });
+      };
+      const t0 = Date.now();
+      const { data, meta } = await healthData(get, W4, { today });
+      assert.ok(Date.now() - t0 < 250, `${where}: siblings were stopped, not waited for`);
+      assert.equal(data[fail].status, 'unavailable', where);
+      assert.deepEqual(data[quick].data, [{ calendarDate: windowStart(quick) }], where);
+      for (let i = 0; i < 4; i++) if (i !== fail && i !== quick) assert.equal(data[i].status, 'skipped', `${where} window ${i}`);
+      assert.equal(meta.retry_at, undefined);
+      assert.ok(!JSON.stringify({ data, meta }).includes('SECRET'));
+      for (const at of [5, 15]) { // before and after the thrown value; the slow siblings are still in flight
+        const ac = new AbortController();
+        setTimeout(() => ac.abort(), at);
+        const stubborn = (p, q, signal) => (Math.round((Date.parse(q.startDate) - Date.parse(START)) / 864e5 / 28) === (fail === 3 ? 2 : 3) ? sleep(60).then(() => []) : get(p, q, signal));
+        await assert.rejects(healthData(stubborn, W4, { today, signal: ac.signal }), (e) => e?.constructor?.name !== 'TypeError' && /cancelled/.test(e.message), `${where} abort at ${at}`);
+      }
+    }
+  });
+}
+
+test('a 404 window does not stop its siblings: they are still asked, answered, and their signal never aborts', async () => {
+  const asked = new Set();
+  let aborted = false;
+  const get = (p, q, signal) => {
+    asked.add(q.startDate);
+    signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+    const i = Math.round((Date.parse(q.startDate) - Date.parse(START)) / 864e5 / 28);
+    if (i === 1) return Promise.reject(err('no data', 404, { code: 'no_data' }));
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => resolve([{ calendarDate: q.startDate }]), 60);
+      signal.addEventListener('abort', () => { clearTimeout(t); reject(signal.reason); }, { once: true });
+    });
+  };
+  const { data } = await healthData(get, args, { today });
+  assert.equal(asked.size, WINDOWS);
+  assert.equal(aborted, false);
+  data.forEach((e, i) => (i === 1 ? assert.equal(e.status, 'not_found') : assert.deepEqual(e.data, [{ calendarDate: windowStart(i) }])));
+});

@@ -75,8 +75,9 @@ test('G1: every metric works with no dates: the last min(7, cap) days ending tod
     const n = Math.min(7, CAPS[metric] ?? 366);
     const want = daysFrom(shift(today, 1 - n), today);
     assert.deepEqual(coveredDays(data), want, metric);
-    const asked = gets.flatMap((g) => daysFrom(...requestedSpan(g)));
-    assert.deepEqual(asked, want, `${metric} requests`);
+    // Requests run in parallel and may reach the fake in any order; the reply's order is checked above.
+    const asked = gets.flatMap((g) => daysFrom(...requestedSpan(g))).sort();
+    assert.deepEqual(asked, want, `${metric} requests: each day exactly once`);
   }
 });
 

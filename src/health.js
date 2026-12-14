@@ -87,19 +87,34 @@ function kind(err) {
   return 'unavailable';
 }
 
-function message(metric, k, err) {
+// A thrown value as plain fields, read once. Anything that throws while being read (a hostile getter, a Proxy, a code
+// whose toString throws) is just 'unavailable', so no raw error escapes and siblings are still stopped.
+function classify(err, ours) {
+  try {
+    let k = kind(err);
+    // After our own stop (not the caller's), however a client reports an aborted request it is a skipped part.
+    if (ours && (k === 'cancelled' || err?.name === 'AbortError')) k = 'skipped';
+    const status = err?.status;
+    const at = err?.retryAt;
+    return { k, status: Number.isInteger(status) ? status : undefined, at: typeof at === 'number' && Math.abs(at) <= 8.64e15 ? at : undefined }; // Date's range
+  } catch {
+    return { k: 'unavailable' };
+  }
+}
+const iso = (at) => (at === undefined ? undefined : new Date(at).toISOString());
+
+function message(metric, k, info = {}) {
   if (Object.hasOwn(KEY_PROBLEM, k)) return `${KEY_PROBLEM[k]} ${KEY_FIX}`;
   if (k === 'cancelled') return CANCELLED;
   if (k === 'not_shared') return `Garmin does not share ${metric} through the Personal API.`;
   if (k === 'offline') return 'Could not reach Garmin (no connection). Check the internet connection and try again.';
   if (k === 'timeout') return 'Garmin did not answer in time. Try again in a few minutes, or ask for fewer days.';
   if (k === 'busy') {
-    const at = retryAt(err);
+    const at = iso(info.at);
     return `Garmin is limiting requests right now. ${at ? `Try again after ${at}` : 'Wait a few minutes'}, and ask for fewer days at a time.`;
   }
-  return `Garmin could not provide ${metric} right now${Number.isInteger(err?.status) ? ` (HTTP ${err.status})` : ''}. Try again later or ask for fewer days.`;
+  return `Garmin could not provide ${metric} right now${info.status ? ` (HTTP ${info.status})` : ''}. Try again later or ask for fewer days.`;
 }
-const retryAt = (err) => (typeof err?.retryAt === 'number' && Math.abs(err.retryAt) <= 8.64e15 ? new Date(err.retryAt).toISOString() : undefined); // Date's range
 
 // `get(path, params, signal)` is the Garmin client's get. Returns { data, meta }; throws a UserError with fixed text
 // when the call is cancelled, the key is the problem, or nothing usable came back.
@@ -127,13 +142,9 @@ export async function healthData(get, { metric, start_date, end_date }, { today,
       try {
         return { value: await get(path, params, stop.signal) };
       } catch (err) {
-        // Once we stopped the rest for a sibling's failure (and the caller did not cancel), however the client reports an
-        // aborted request (our reason, code 'cancelled' or an AbortError) it is a skipped part, not a cancellation.
-        const ours = stop.signal.aborted && !signal?.aborted;
-        let k = kind(err);
-        if (ours && (k === 'cancelled' || err?.name === 'AbortError')) k = 'skipped';
-        if (k !== 'not_found') stop.abort(SKIP);
-        return { k, err };
+        const info = classify(err, stop.signal.aborted && !signal?.aborted);
+        if (info.k !== 'not_found') stop.abort(SKIP);
+        return info;
       }
     }));
   } finally {
@@ -144,8 +155,8 @@ export async function healthData(get, { metric, start_date, end_date }, { today,
   if (fatal) throw new UserError(message(metric, fatal.k));
   // The failure to report: the busy one with the latest retry time if any (so warning and retry_at agree), else the first.
   const failures = outcomes.filter((o) => o.k && o.k !== 'not_found' && o.k !== 'skipped');
-  const failed = failures.filter((o) => retryAt(o.err)).sort((a, b) => a.err.retryAt - b.err.retryAt).at(-1) ?? failures[0];
-  if (failed && !outcomes.some((o) => 'value' in o)) throw new UserError(message(metric, failed.k, failed.err));
+  const failed = failures.filter((o) => o.at !== undefined).sort((a, b) => a.at - b.at).at(-1) ?? failures[0];
+  if (failed && !outcomes.some((o) => 'value' in o)) throw new UserError(message(metric, failed.k, failed));
 
   const entries = parts.map(({ key }, i) => {
     const o = outcomes[i];
@@ -154,7 +165,7 @@ export async function healthData(get, { metric, start_date, end_date }, { today,
     if (v === undefined || (Array.isArray(v) && v.every((x) => x === null))) return { ...key, status: 'empty' };
     return { ...key, data: v };
   });
-  const extra = { warnings: failed ? [message(metric, failed.k, failed.err)] : [], retry_at: retryAt(failed?.err) };
+  const extra = { warnings: failed ? [message(metric, failed.k, failed)] : [], retry_at: iso(failed?.at) };
   const reply = (data) => {
     const meta = describe(metric, days, parts, data, extra);
     return { data, meta, size: JSON.stringify({ today: localDate(new Date()), data, meta }).length };
